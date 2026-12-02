@@ -27,11 +27,28 @@ jobs:
           New-Item -ItemType Directory $dir | Out-Null
           Copy-Item target/release/agent-indicator.exe, README.md, LICENSE $dir
           Compress-Archive -Path $dir -DestinationPath "$dir.zip"
+          # Scoop manifest: scoop install https://github.com/<repo>/releases/latest/download/agent-indicator.json
+          $manifest = [ordered]@{
+            version     = $v.TrimStart('v')
+            description = 'Tray indicator for the remaining rate limits of Codex, Claude Code and Antigravity'
+            homepage    = "https://github.com/${{ github.repository }}"
+            license     = 'MIT'
+            url         = "https://github.com/${{ github.repository }}/releases/download/$v/$exe#/agent-indicator.exe"
+            hash        = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+            bin         = 'agent-indicator.exe'
+            shortcuts   = @(,@('agent-indicator.exe', 'Agent Indicator'))
+            checkver    = 'github'
+            autoupdate  = @{ url = "https://github.com/${{ github.repository }}/releases/download/v`$version/agent-indicator-v`$version-windows-x64.exe#/agent-indicator.exe" }
+          }
+          $manifest | ConvertTo-Json -Depth 5 | Set-Content agent-indicator.json -Encoding utf8NoBOM
+          Get-Content agent-indicator.json
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             agent-indicator-*-windows-x64.exe
             agent-indicator-*-windows-x64.zip
+            agent-indicator.json
+            install.ps1
           generate_release_notes: true
 
   linux:

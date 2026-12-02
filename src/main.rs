@@ -2,43 +2,11 @@
 
 #[cfg(windows)]
 mod flyout;
-/// Linux trays (StatusNotifier/AppIndicator) report no hover or click, so the expanded
-/// indicator is Windows-only; the right-click menu carries the same details everywhere.
+/// Linux trays (StatusNotifier/AppIndicator) report no hover or click, so there the expanded
+/// indicator is a GTK window opened from the menu ("詳細を表示").
 #[cfg(not(windows))]
-mod flyout {
-    use crate::model::Agent;
-
-    #[allow(dead_code)]
-    pub struct Anchor {
-        pub left: i32,
-        pub top: i32,
-        pub right: i32,
-        pub bottom: i32,
-    }
-    #[allow(dead_code)]
-    pub struct Row {
-        pub label: String,
-        pub remaining: f64,
-        pub detail: String,
-    }
-    #[allow(dead_code)]
-    pub struct Content {
-        pub agent: Agent,
-        pub title: String,
-        pub rows: Vec<Row>,
-        pub footer: String,
-        pub warn: bool,
-        pub stale: bool,
-    }
-    pub fn init() {}
-    pub fn hide() {}
-    pub fn shown_agent() -> Option<Agent> {
-        None
-    }
-    pub fn update(_: Content) {}
-    pub fn hover(_: Anchor, _: Content) {}
-    pub fn click(_: Anchor, _: Content) {}
-}
+#[path = "flyout_gtk.rs"]
+mod flyout;
 mod icon;
 mod model;
 mod providers;
@@ -63,11 +31,17 @@ const RATE_LIMIT_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
 const RESET_GRACE: Duration = Duration::from_secs(30);
 const RESUME_DELAY: Duration = Duration::from_secs(15);
+/// No keyboard/mouse input for this long counts as away (Windows only).
+const IDLE_AFTER: Duration = Duration::from_secs(10 * 60);
+/// Polling interval while away; input wakes the worker for an immediate fetch.
+const IDLE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 enum UserEvent {
     Update(Agent, Result<Snapshot, FetchError>),
     Menu(String),
     Tray(TrayIconEvent),
+    /// Every minute, so "あと…" countdowns stay current between fetches.
+    Tick,
 }
 
 struct Entry {
@@ -108,6 +82,15 @@ fn main() {
                 let _ = p.send_event(UserEvent::Tray(e));
             }
         }));
+    }
+
+    {
+        let proxy = proxy.clone();
+        std::thread::spawn(move || {
+            while proxy.send_event(UserEvent::Tick).is_ok() {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        });
     }
 
     let mut entries: Vec<Entry> = Agent::ALL
@@ -152,6 +135,13 @@ fn main() {
                         created = true;
                     }
                 }
+                #[cfg(not(windows))]
+                if std::env::var_os("AGENT_INDICATOR_OPEN_DETAILS").is_some()
+                    && flyout::shown_agent().is_none()
+                    && let Some(e) = entries.iter().find(|e| e.last.as_ref().is_some_and(|s| !s.windows.is_empty()))
+                {
+                    flyout::show(flyout_content(e));
+                }
                 if created {
                     // Explorer creates the per-icon settings shortly after the icon appears.
                     std::thread::spawn(|| {
@@ -168,6 +158,12 @@ fn main() {
                     }
                     *control_flow = ControlFlow::Exit;
                 }
+                #[cfg(not(windows))]
+                id if id.starts_with("details:") => {
+                    if let Some(e) = entries.iter().find(|e| id == format!("details:{}", e.agent.key())) {
+                        flyout::show(flyout_content(e));
+                    }
+                }
                 "refresh" => entries.iter().for_each(|e| {
                     let _ = e.refresh.send(());
                 }),
@@ -178,6 +174,20 @@ fn main() {
                 _ => {}
             },
             Event::UserEvent(UserEvent::Tray(ev)) => on_tray_event(&entries, ev),
+            Event::UserEvent(UserEvent::Tick) => {
+                for e in &entries {
+                    if flyout::shown_agent() == Some(e.agent) {
+                        flyout::update(flyout_content(e));
+                    }
+                    // Windows menus are rebuilt only on fetch (a rebuild could disturb an open
+                    // menu); the flyout is always fresh there. Linux shows menu + tooltip only.
+                    #[cfg(not(windows))]
+                    if let Some(tray) = &e.tray {
+                        set_tooltip(tray, e);
+                        fill_menu(e);
+                    }
+                }
+            }
             _ => {}
         }
     });
@@ -204,10 +214,13 @@ fn worker(agent: Agent, proxy: EventLoopProxy<UserEvent>, refresh: Receiver<()>)
                 (MIN_INTERVAL * 2u32.saturating_pow(failures.min(6) - 1)).min(MAX_BACKOFF)
             }
         };
+        // Nobody is looking while the user is away: poll rarely, and fetch as soon as they return.
+        let away = idle_secs().is_some_and(|s| s >= IDLE_AFTER.as_secs());
+        let delay = if away { delay.max(IDLE_INTERVAL) } else { delay };
         if proxy.send_event(UserEvent::Update(agent, result)).is_err() {
             return;
         }
-        if !wait(delay, &refresh) {
+        if !wait(delay, &refresh, away) {
             return;
         }
     }
@@ -231,8 +244,25 @@ fn tick_ms() -> u64 {
     ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
 }
 
-/// Waits `delay` counting sleep time. Returns false when the app is exiting.
-fn wait(delay: Duration, refresh: &Receiver<()>) -> bool {
+/// Seconds since the last keyboard/mouse input in this session.
+#[cfg(windows)]
+fn idle_secs() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut lii = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    // Both are 32-bit tick counts, so wrapping_sub stays correct across the 49.7-day wrap.
+    unsafe { (GetLastInputInfo(&mut lii) != 0).then(|| GetTickCount().wrapping_sub(lii.dwTime) as u64 / 1000) }
+}
+
+/// Linux has no portable idle API (X11 and each Wayland compositor differ): never "away".
+#[cfg(not(windows))]
+fn idle_secs() -> Option<u64> {
+    None
+}
+
+/// Waits `delay` counting sleep time. With `wake_on_input`, returns early once the user is
+/// active again. Returns false when the app is exiting.
+fn wait(delay: Duration, refresh: &Receiver<()>, wake_on_input: bool) -> bool {
     let deadline = tick_ms() + delay.as_millis() as u64;
     loop {
         let now = tick_ms();
@@ -251,6 +281,9 @@ fn wait(delay: Duration, refresh: &Receiver<()>) -> bool {
                 if slept > step + Duration::from_secs(90) {
                     // Resumed from sleep: give the network a moment, then fetch.
                     std::thread::sleep(RESUME_DELAY);
+                    return true;
+                }
+                if wake_on_input && idle_secs().is_some_and(|s| s < 60) {
                     return true;
                 }
             }
@@ -320,7 +353,11 @@ fn set_tooltip(_: &TrayIcon, _: &Entry) {}
 fn set_tooltip(tray: &TrayIcon, e: &Entry) {
     let mut parts = vec![title(e)];
     if let Some(s) = &e.last {
-        parts.extend(s.windows.iter().map(|w| format!("{} {}%", w.label, model::pct(w.remaining))));
+        parts.extend(s.windows.iter().map(|w| match w.resets_at {
+            Some(t) if depleted(w) => format!("{} 使い切り {}", w.label, recovery(t)),
+            Some(t) => format!("{} {}%（{}）", w.label, model::pct(w.remaining), fmt_countdown(t)),
+            None => format!("{} {}%", w.label, model::pct(w.remaining)),
+        }));
         if s.windows.is_empty() {
             parts.push("使用中の枠なし".into());
         }
@@ -369,6 +406,16 @@ fn long_label(label: &str) -> String {
     }
 }
 
+/// Treated as used up: nothing usable is left until the reset.
+fn depleted(w: &model::Window) -> bool {
+    w.remaining < 1.0
+}
+
+/// "あと2h13mで回復（07:20）"
+fn recovery(t: DateTime<Utc>) -> String {
+    format!("{}で回復（{}）", fmt_countdown(t), fmt_reset(t))
+}
+
 fn flyout_content(e: &Entry) -> flyout::Content {
     let rows: Vec<flyout::Row> = e
         .last
@@ -378,6 +425,7 @@ fn flyout_content(e: &Entry) -> flyout::Content {
             label: long_label(&w.label),
             remaining: w.remaining,
             detail: match w.resets_at {
+                Some(t) if depleted(w) => format!("使い切り・{}", recovery(t)),
                 Some(t) => format!("リセット {}（{}）", fmt_reset(t), fmt_countdown(t)),
                 None => "リセット時刻不明".into(),
             },
@@ -388,7 +436,8 @@ fn flyout_content(e: &Entry) -> flyout::Content {
         (Some(err), Some(t)) => format!("⚠ {}（前回 {t}）", err.message()),
         (Some(err), None) => format!("⚠ {}", err.message()),
         (None, Some(t)) if rows.is_empty() => format!("使用中の枠はありません　・更新 {t}"),
-        (None, Some(t)) => format!("更新 {t}　・右クリックでメニュー"),
+        (None, Some(t)) if cfg!(windows) => format!("更新 {t}　・右クリックでメニュー"),
+        (None, Some(t)) => format!("更新 {t}"),
         (None, None) => "取得中…".into(),
     };
     flyout::Content {
@@ -439,10 +488,20 @@ fn fill_menu(e: &Entry) {
     while menu.remove_at(0).is_some() {}
     let info = |text: String| MenuItem::new(text, false, None);
     let _ = menu.append(&info(title(e)));
+    #[cfg(not(windows))]
+    {
+        let id = format!("details:{}", e.agent.key());
+        let _ = menu.append(&MenuItem::with_id(id, "詳細を表示", true, None));
+    }
     if let Some(err) = &e.error {
         let _ = menu.append(&info(format!("⚠ {}", err.message())));
     }
     if let Some(s) = &e.last {
+        for w in s.windows.iter().filter(|w| depleted(w)) {
+            if let Some(t) = w.resets_at {
+                let _ = menu.append(&info(format!("⛔ {} 使い切り — {}", long_label(&w.label), recovery(t))));
+            }
+        }
         for w in &s.windows {
             let reset = match w.resets_at {
                 Some(t) => format!("  ・リセット {}（{}）", fmt_reset(t), fmt_countdown(t)),
@@ -541,6 +600,22 @@ mod tests {
 
     fn unused() -> Option<Snapshot> {
         Some(Snapshot::new(None, vec![]))
+    }
+
+    #[test]
+    fn depleted_window_shows_recovery_time() {
+        let reset = Utc::now() + chrono::Duration::minutes(133);
+        let w = |remaining| model::Window {
+            label: "5h".into(),
+            kind: model::Kind::FiveHour,
+            remaining,
+            resets_at: Some(reset),
+        };
+        let e = entry(Agent::Claude, Some(Snapshot::new(None, vec![w(0.0), w(40.0)])), None);
+        let rows = flyout_content(&e).rows;
+        assert!(rows[0].detail.starts_with("使い切り・あと2h1"), "{}", rows[0].detail);
+        assert!(rows[0].detail.contains("で回復（"));
+        assert!(rows[1].detail.starts_with("リセット "));
     }
 
     #[test]

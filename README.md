@@ -6,9 +6,9 @@ AI コーディングエージェントの**レート制限の残り**（5時間
 Shows the remaining rate limits (5-hour / weekly windows) of **Codex**, **Claude Code** and
 **Antigravity** as circular gauges in the system tray. Windows and Linux (with a Nix flake).
 
-| トレイアイコン | 拡張インジケーター（Windows） |
-|---|---|
-| ![tray icons](docs/tray-icons.png) | ![flyout](docs/flyout.png) |
+| トレイアイコン | 拡張インジケーター（Windows） | 詳細ウィンドウ（Linux） |
+|---|---|---|
+| ![tray icons](docs/tray-icons.png) | ![flyout](docs/flyout.png) | ![linux popup](docs/flyout-linux.png) |
 
 ## 機能
 
@@ -19,8 +19,11 @@ Shows the remaining rate limits (5-hour / weekly windows) of **Codex**, **Claude
 - 一切使っていない枠（残り100%）は表示しない。使っている枠が無いエージェントはアイコンごと隠れる。
 - **Windows**：アイコンにカーソルを合わせると拡張インジケーター（枠ごとのゲージ・残り%・リセット時刻と残り時間）を表示。
   左クリックで固定表示。
+- **Linux**：アイコンのメニューの「詳細を表示」で同じ内容の詳細ウィンドウを表示（ライト/ダークテーマに追従）。
 - 右クリックメニュー：枠ごとの詳細 / 今すぐ更新 / ログイン時に起動 / 終了。
+- 枠を使い切ると「使い切り・あと2h13mで回復（07:20）」のように回復までの時間を前面に表示（1分ごとに更新）。
 - 5分ごとに更新。リセット時刻の直後にも再取得。スリープ復帰・エラー時のバックオフに対応。
+- **Windows**：10分以上キーボード・マウス操作が無い間は30分ごとの更新に減らし、操作が戻るとすぐ取得し直す。
 
 ## データの取得方法
 
@@ -45,7 +48,30 @@ Shows the remaining rate limits (5-hour / weekly windows) of **Codex**, **Claude
 
 ## インストール
 
-### Windows（ダウンロード）
+### Windows（かんたんインストール・おすすめ）
+
+PowerShell に次の1行を貼り付けて実行します（管理者権限は不要）。
+
+```powershell
+irm https://raw.githubusercontent.com/soponium/agent-indicator/main/install.ps1 | iex
+```
+
+- 最新版をダウンロードし、`SHA256SUMS.txt` でハッシュを検証してから
+  `%LOCALAPPDATA%\Programs\agent-indicator\` に入れ、スタートメニューへの登録・ログイン時の自動起動・起動まで行います。
+- **更新**：同じ1行をもう一度実行するだけです（動いているものは自動で終了して入れ替えます）。
+- **アンインストール**：
+  ```powershell
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/soponium/agent-indicator/main/install.ps1))) -Uninstall
+  ```
+- 自動起動を設定したくない場合は `-NoAutostart` を付けてください（付け方はアンインストールと同じ形式）。
+
+### Windows（Scoop）
+
+```powershell
+scoop install https://github.com/soponium/agent-indicator/releases/latest/download/agent-indicator.json
+```
+
+### Windows（手動ダウンロード）
 
 [Releases](https://github.com/soponium/agent-indicator/releases/latest) から
 `agent-indicator-<バージョン>-windows-x64.exe` をダウンロードして実行するだけです（インストール不要の単体 exe）。
@@ -54,8 +80,8 @@ Shows the remaining rate limits (5-hour / weekly windows) of **Codex**, **Claude
 2. 右クリックメニューの「Windows 起動時に開始」で自動起動を ON
 3. やめるときは同メニューで自動起動を OFF にしてから「終了」し、exe を削除
 
-> 署名していない exe のため、初回起動時に Microsoft Defender SmartScreen の警告が出ることがあります。
-> 「詳細情報」→「実行」で起動できます。不安な場合は下記の手順でソースからビルドしてください。
+> 署名していない exe のため、ブラウザでダウンロードした場合は初回起動時に Microsoft Defender SmartScreen の警告が出ることがあります。
+> 「詳細情報」→「実行」で起動できます（上のかんたんインストールでは通常出ません）。
 > 配布物は GitHub Actions がこのリポジトリのソースからビルドしたもので、`SHA256SUMS.txt` でハッシュを確認できます。
 
 ### Windows（ソースからビルド）
@@ -133,8 +159,10 @@ cargo build --release
 - トレイは StatusNotifierItem / AppIndicator を使います。**GNOME では
   [AppIndicator 拡張](https://extensions.gnome.org/extension/615/appindicator-support/) が必要**です
   （KDE Plasma・Xfce・waybar の tray などはそのままで表示されます）。
-- Linux のトレイはホバー・クリックのイベントを通知しないため、拡張インジケーターは Windows のみです。
-  同じ情報はアイコンのメニューと、ツールチップ（KDE Plasma・waybar など対応トレイのみ）に表示されます。
+- Linux のトレイはホバー・クリックのイベントを通知しないため、アイコンのメニューの「**詳細を表示**」から
+  詳細ウィンドウ（枠ごとのゲージ・残り%・リセットまでの時間）を開きます。Esc・×・ほかのウィンドウをクリックで閉じます。
+  X11 ではマウスの位置に、Wayland ではコンポジタが決めた位置に開きます。
+  要約はツールチップ（KDE Plasma・waybar など対応トレイのみ）にも表示されます。
 - 「ログイン時に開始」は `~/.config/autostart/agent-indicator.desktop` を作成します。
   Nix でインストールした場合は、更新で変わらないプロファイル側のパス（`/etc/profiles/per-user/$USER/bin` など）を書き込みます。
   素の Hyprland など XDG autostart を実行しない環境では、`exec-once = agent-indicator` などで起動してください。

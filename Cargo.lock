@@ -13,6 +13,7 @@ name = "agent-indicator"
 version = "0.1.2"
 dependencies = [
  "chrono",
+ "gtk",
  "libc",
  "serde_json",
  "tao",
