@@ -10,6 +10,9 @@ Shows the remaining rate limits (5-hour / weekly windows) of **Codex**, **Claude
 |---|---|---|
 | ![tray icons](docs/tray-icons.png) | ![flyout](docs/flyout.png) | ![linux popup](docs/flyout-linux.png) |
 
+トレイアイコンは左から Claude（5時間枠 72%・週間枠 45%）、Codex（週間枠が残り少ない）、Antigravity（週間枠のみ）、取得エラー時。
+上段がダーク、下段がライトのタスクバーです。
+
 ## 機能
 
 - エージェントごとに1つのトレイアイコン。中心の丸の色でエージェントを区別

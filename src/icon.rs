@@ -63,6 +63,11 @@ fn sample(x: f64, y: f64, rings: &[Ring], dot_r: f64, dot: [u8; 4], gray: bool) 
 
 /// Render a SIZE x SIZE RGBA icon.
 pub fn render(agent: Agent, snap: Option<&Snapshot>, stale: bool) -> Vec<u8> {
+    render_at(agent, snap, stale, SIZE)
+}
+
+/// Same drawing at `size` x `size` pixels (geometry is defined on the 32px grid and scaled).
+pub fn render_at(agent: Agent, snap: Option<&Snapshot>, stale: bool, size: u32) -> Vec<u8> {
     let gray = stale || snap.is_none();
     let five = snap.and_then(|s| s.min_of(Kind::FiveHour));
     let week = snap.and_then(|s| s.min_of(Kind::Weekly));
@@ -88,17 +93,18 @@ pub fn render(agent: Agent, snap: Option<&Snapshot>, stale: bool) -> Vec<u8> {
 
     let [r, g, b] = agent.color();
     let dot = [r, g, b, 255];
-    let mut buf = vec![0u8; (SIZE * SIZE * 4) as usize];
+    let mut buf = vec![0u8; (size * size * 4) as usize];
     let n = (SS * SS) as f64;
+    let scale = SIZE as f64 / size as f64;
 
-    for py in 0..SIZE as usize {
-        for px in 0..SIZE as usize {
+    for py in 0..size as usize {
+        for px in 0..size as usize {
             // Accumulate premultiplied color over sub-samples.
             let mut acc = [0f64; 4];
             for sy in 0..SS {
                 for sx in 0..SS {
-                    let x = px as f64 + (sx as f64 + 0.5) / SS as f64;
-                    let y = py as f64 + (sy as f64 + 0.5) / SS as f64;
+                    let x = (px as f64 + (sx as f64 + 0.5) / SS as f64) * scale;
+                    let y = (py as f64 + (sy as f64 + 0.5) / SS as f64) * scale;
                     if let Some(c) = sample(x, y, &rings, dot_r, dot, gray) {
                         let a = c[3] as f64 / 255.0;
                         acc[0] += c[0] as f64 * a;
@@ -108,7 +114,7 @@ pub fn render(agent: Agent, snap: Option<&Snapshot>, stale: bool) -> Vec<u8> {
                     }
                 }
             }
-            let i = (py * SIZE as usize + px) * 4;
+            let i = (py * size as usize + px) * 4;
             if acc[3] > 0.0 {
                 for k in 0..3 {
                     buf[i + k] = (acc[k] / acc[3]).round() as u8;
@@ -141,6 +147,33 @@ mod tests {
             assert_eq!(render(agent, None, false).len(), expected);
             assert_eq!(render(agent, Some(&s), false).len(), expected);
             assert_eq!(render(agent, Some(&s), true).len(), expected);
+        }
+    }
+
+    /// `cargo test docs_icons -- --ignored` writes raw 128px RGBA renders to target/docs-icons
+    /// (composed into docs/tray-icons.png by a script).
+    #[test]
+    #[ignore]
+    fn docs_icons() {
+        let two = |five: f64, week: f64| {
+            Snapshot::new(
+                None,
+                vec![
+                    Window { label: "5h".into(), kind: Kind::FiveHour, remaining: five, resets_at: None },
+                    Window { label: "週".into(), kind: Kind::Weekly, remaining: week, resets_at: None },
+                ],
+            )
+        };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/docs-icons");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cases = [
+            ("claude", Agent::Claude, Some(two(72.0, 45.0)), false),
+            ("codex", Agent::Codex, Some(two(88.0, 12.0)), false),
+            ("antigravity", Agent::Antigravity, Some(snap(Kind::Weekly, 64.0)), false),
+            ("error", Agent::Claude, Some(two(60.0, 80.0)), true),
+        ];
+        for (name, agent, s, stale) in cases {
+            std::fs::write(dir.join(format!("{name}.rgba")), render_at(agent, s.as_ref(), stale, 128)).unwrap();
         }
     }
 
