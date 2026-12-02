@@ -48,7 +48,7 @@ Shows the remaining rate limits (5-hour / weekly windows) of **Codex**, **Claude
 
 ## インストール
 
-### Windows（かんたんインストール・おすすめ）
+### Windows
 
 PowerShell に次の1行を貼り付けて実行します（管理者権限は不要）。
 
