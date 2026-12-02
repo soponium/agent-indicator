@@ -1,6 +1,6 @@
 [package]
 name = "agent-indicator"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 description = "System tray indicator for the remaining rate limits of Codex, Claude Code and Antigravity"
 license = "MIT"
