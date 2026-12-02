@@ -73,3 +73,7 @@ pub fn set_enabled(enable: bool) {
         let _ = key.delete_value(VALUE);
     }
 }
+
+pub fn managed_by_systemd() -> bool {
+    false
+}

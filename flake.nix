@@ -18,6 +18,8 @@
         default = agent-indicator;
       });
 
+      homeManagerModules.default = import ./nix/hm-module.nix self;
+
       overlays.default = final: _prev: {
         agent-indicator = final.callPackage ./nix/package.nix { };
       };

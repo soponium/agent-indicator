@@ -6,7 +6,11 @@ use serde_json::Value;
 use super::{kind_for_minutes, process};
 use crate::model::{FetchError, Snapshot, Window, clamp_pct};
 
-const INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"agent-indicator","version":"0.1.0"}}}"#;
+const INIT: &str = concat!(
+    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"agent-indicator","version":""#,
+    env!("CARGO_PKG_VERSION"),
+    r#""}}}"#
+);
 const INITIALIZED: &str = r#"{"jsonrpc":"2.0","method":"initialized"}"#;
 const READ: &str = r#"{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read"}"#;
 

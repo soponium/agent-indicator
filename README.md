@@ -50,7 +50,7 @@ Shows the remaining rate limits (5-hour / weekly windows) of **Codex**, **Claude
 [Releases](https://github.com/soponium/agent-indicator/releases/latest) から
 `agent-indicator-<バージョン>-windows-x64.exe` をダウンロードして実行するだけです（インストール不要の単体 exe）。
 
-1. exe を好きな場所（例：`%LOCALAPPDATA%\Programsgent-indicator\`）に置いて起動
+1. exe を好きな場所（例：`%LOCALAPPDATA%\Programs\agent-indicator\`）に置いて起動
 2. 右クリックメニューの「Windows 起動時に開始」で自動起動を ON
 3. やめるときは同メニューで自動起動を OFF にしてから「終了」し、exe を削除
 
@@ -95,6 +95,22 @@ flake の入力として使う場合：
 }
 ```
 
+#### home-manager（ログイン時に自動起動）
+
+systemd ユーザーサービスとして、グラフィカルセッションの開始時に起動します。
+
+```nix
+{
+  inputs.agent-indicator.url = "github:soponium/agent-indicator";
+
+  # home-manager の modules に追加
+  imports = [ inputs.agent-indicator.homeManagerModules.default ];
+  services.agent-indicator.enable = true;
+}
+```
+
+この方法で起動した場合、メニューの「ログイン時に開始」は表示されません（systemd 側で管理するため）。
+
 開発用シェル：`nix develop` → `cargo run`
 
 ### その他の Linux
@@ -122,13 +138,18 @@ cargo build --release
 - 「ログイン時に開始」は `~/.config/autostart/agent-indicator.desktop` を作成します。
   Nix でインストールした場合は、更新で変わらないプロファイル側のパス（`/etc/profiles/per-user/$USER/bin` など）を書き込みます。
   素の Hyprland など XDG autostart を実行しない環境では、`exec-once = agent-indicator` などで起動してください。
-  NixOS / home-manager では、代わりに systemd ユーザーサービスや `xdg.autostart` で起動してもかまいません。
+  home-manager を使っている場合は、上記の home-manager モジュールがおすすめです。
 
 ## デバッグ
 
 ```sh
-agent-indicator --once   # 全エージェントを1回取得して標準出力に表示（Windows はデバッグビルドで）
+agent-indicator --once   # 全エージェントを1回取得して標準出力に表示
 ```
+
+Windows の配布版は GUI アプリのため、ファイルにリダイレクトすると確実です：
+`agent-indicator.exe --once > once.txt`
+
+取得に失敗したときは、`codex` / `agy` がエラー出力に出した最後の1行がエラーメッセージに付きます。
 
 ## 開発
 

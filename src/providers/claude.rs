@@ -47,11 +47,10 @@ pub fn fetch() -> Result<Snapshot, FetchError> {
         .and_then(Value::as_str)
         .filter(|t| !t.trim().is_empty())
         .ok_or_else(|| FetchError::Auth("アクセストークンがありません".into()))?;
-    if let Some(exp_ms) = oauth.get("expiresAt").and_then(Value::as_i64) {
-        if exp_ms <= Utc::now().timestamp_millis() {
+    if let Some(exp_ms) = oauth.get("expiresAt").and_then(Value::as_i64)
+        && exp_ms <= Utc::now().timestamp_millis() {
             return Err(FetchError::Auth("トークン期限切れ。Claude Code を一度起動してください".into()));
         }
-    }
     let plan = oauth.get("subscriptionType").and_then(Value::as_str).map(str::to_string);
 
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -65,7 +64,7 @@ pub fn fetch() -> Result<Snapshot, FetchError> {
         .get(URL)
         .header("Authorization", &format!("Bearer {token}"))
         .header("anthropic-beta", "oauth-2025-04-20")
-        .header("User-Agent", "agent-indicator/0.1")
+        .header("User-Agent", concat!("agent-indicator/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| FetchError::Other(format!("通信エラー ({})", short_err(&e))))?;
 

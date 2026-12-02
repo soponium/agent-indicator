@@ -81,6 +81,11 @@ impl FetchError {
     }
 }
 
+/// Remaining % as shown everywhere (rounded down, so "1%" never means "already 0").
+pub fn pct(remaining: f64) -> String {
+    format!("{:.0}", remaining.floor())
+}
+
 impl Snapshot {
     pub fn new(plan: Option<String>, windows: Vec<Window>) -> Self {
         Snapshot { plan, windows, fetched_at: Local::now() }

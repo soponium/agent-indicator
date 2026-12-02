@@ -167,7 +167,7 @@ fn spawn(program: &str, args: &[&str]) -> Result<Child, FetchError> {
             .current_dir(std::env::temp_dir())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         tree::configure(&mut cmd);
         match cmd.spawn() {
             Ok(child) => return Ok(child),
@@ -198,6 +198,24 @@ pub fn run_until_line(
         let _ = s.flush();
     }
 
+    // Last stderr line, appended to errors so failures of the CLI are diagnosable.
+    let last_err = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let last_err = last_err.clone();
+        std::thread::spawn(move || {
+            let mut r = BufReader::new(stderr);
+            let mut buf = Vec::new();
+            while matches!(r.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
+                let line = String::from_utf8_lossy(&buf).trim().to_string();
+                if !line.is_empty()
+                    && let Ok(mut l) = last_err.lock() {
+                        *l = line.chars().take(120).collect();
+                    }
+                buf.clear();
+            }
+        });
+    }
+
     let stdout = child.stdout.take().expect("piped stdout");
     let (tx, rx) = mpsc::channel::<String>();
     let reader = std::thread::spawn(move || {
@@ -219,6 +237,10 @@ pub fn run_until_line(
     });
 
     let deadline = Instant::now() + TIMEOUT;
+    let with_stderr = |msg: String| {
+        let tail = last_err.lock().map(|l| l.clone()).unwrap_or_default();
+        FetchError::Other(if tail.is_empty() { msg } else { format!("{msg}: {tail}") })
+    };
     let result = loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -231,7 +253,9 @@ pub fn run_until_line(
                 break Err(FetchError::Other(format!("{program} がタイムアウトしました")));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                break Err(FetchError::Other(format!("{program} が応答せずに終了しました")));
+                // Give the stderr reader a moment to catch the final message.
+                std::thread::sleep(Duration::from_millis(100));
+                break Err(with_stderr(format!("{program} が応答せずに終了しました")));
             }
         }
     };

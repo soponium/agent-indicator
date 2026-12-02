@@ -9,7 +9,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "agent-indicator";
-  version = "0.1.1";
+  version = (lib.importTOML ../Cargo.toml).package.version;
 
   src = lib.fileset.toSource {
     root = ../.;

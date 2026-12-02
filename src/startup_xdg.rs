@@ -78,5 +78,11 @@ pub fn set_enabled(enable: bool) {
     let _ = std::fs::write(&path, entry);
 }
 
+/// Started as a systemd unit (e.g. the home-manager module): autostart is handled there,
+/// so the XDG toggle is hidden to avoid starting twice.
+pub fn managed_by_systemd() -> bool {
+    std::env::var_os("INVOCATION_ID").is_some_and(|v| !v.is_empty())
+}
+
 /// Only needed on Windows 11 (overflow area); trays on Linux show every item.
 pub fn promote_tray_icons() {}

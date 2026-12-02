@@ -247,13 +247,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let hdc = BeginPaint(hwnd, &mut ps);
                 STATE.with(|s| {
-                    if let Some(s) = s.borrow().as_ref() {
-                        if let Some(c) = &s.content {
+                    if let Some(s) = s.borrow().as_ref()
+                        && let Some(c) = &s.content {
                             let mut rc: RECT = std::mem::zeroed();
                             GetClientRect(hwnd, &mut rc);
                             paint(hdc, rc.right, rc.bottom, c, s.scale);
                         }
-                    }
                 });
                 EndPaint(hwnd, &ps);
                 0
@@ -346,12 +345,13 @@ struct Canvas<'a> {
 
 impl Canvas<'_> {
     fn fill(&mut self, c: [u8; 3]) {
-        for p in self.px.chunks_exact_mut(4) {
+        for p in self.px.as_chunks_mut::<4>().0 {
             p.copy_from_slice(&[c[2], c[1], c[0], 255]);
         }
     }
 
     /// Anti-aliased ring (inner = 0 gives a disc). `frac` of it from 12 o'clock is `fill`.
+    #[allow(clippy::too_many_arguments)]
     fn ring(&mut self, cx: f64, cy: f64, outer: f64, inner: f64, frac: f64, fill: [u8; 3], track: [u8; 3]) {
         const SS: i32 = 4;
         let (x0, x1) = (((cx - outer).floor() as i32).max(0), ((cx + outer).ceil() as i32).min(self.w - 1));
@@ -483,9 +483,9 @@ unsafe fn paint(target: HDC, w: i32, h: i32, c: &Content, s: f64) {
         text(mem, &c.title, f_title, th.text, r(PAD + 20.0, PAD, inner_w - 20.0, HEADER, s), DT_LEFT | DT_VCENTER);
         for (i, row) in c.rows.iter().enumerate() {
             let y = PAD + HEADER + ROW * i as f64;
-            let pct = format!("{:.0}", row.remaining.floor());
+            let pct = crate::model::pct(row.remaining);
             text(mem, &pct, f_pct, th.text, r(PAD, y + ROW / 2.0 - 10.0, 44.0, 20.0, s), DT_CENTER | DT_VCENTER);
-            text(mem, &format!("{}  残り {:.0}%", row.label, row.remaining.floor()), f_label, th.text, r(PAD + 56.0, y + 9.0, inner_w - 56.0, 20.0, s), DT_LEFT | DT_VCENTER);
+            text(mem, &format!("{}  残り {pct}%", row.label), f_label, th.text, r(PAD + 56.0, y + 9.0, inner_w - 56.0, 20.0, s), DT_LEFT | DT_VCENTER);
             text(mem, &row.detail, f_small, th.sub, r(PAD + 56.0, y + 30.0, inner_w - 56.0, 18.0, s), DT_LEFT | DT_VCENTER);
         }
         let fy = PAD + HEADER + ROW * c.rows.len() as f64;

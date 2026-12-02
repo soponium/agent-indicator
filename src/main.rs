@@ -8,6 +8,7 @@ mod flyout;
 mod flyout {
     use crate::model::Agent;
 
+    #[allow(dead_code)]
     pub struct Anchor {
         pub left: i32,
         pub top: i32,
@@ -275,11 +276,10 @@ fn should_show(e: &Entry) -> bool {
 fn visibility(entries: &[Entry]) -> Vec<bool> {
     let mut v: Vec<bool> = entries.iter().map(should_show).collect();
     let all_reported = entries.iter().all(|e| e.last.is_some() || e.error.is_some());
-    if all_reported && !v.contains(&true) {
-        if let Some(i) = entries.iter().position(|e| !not_installed(e)).or((!v.is_empty()).then_some(0)) {
+    if all_reported && !v.contains(&true)
+        && let Some(i) = entries.iter().position(|e| !not_installed(e)).or((!v.is_empty()).then_some(0)) {
             v[i] = true;
         }
-    }
     v
 }
 
@@ -320,7 +320,7 @@ fn set_tooltip(_: &TrayIcon, _: &Entry) {}
 fn set_tooltip(tray: &TrayIcon, e: &Entry) {
     let mut parts = vec![title(e)];
     if let Some(s) = &e.last {
-        parts.extend(s.windows.iter().map(|w| format!("{} {:.0}%", w.label, w.remaining)));
+        parts.extend(s.windows.iter().map(|w| format!("{} {}%", w.label, model::pct(w.remaining))));
         if s.windows.is_empty() {
             parts.push("使用中の枠なし".into());
         }
@@ -336,11 +336,10 @@ fn on_tray_event(entries: &[Entry], ev: TrayIconEvent) {
     let find = |id: &tray_icon::TrayIconId| entries.iter().find(|e| e.agent.key() == id.0);
     match ev {
         TrayIconEvent::Enter { id, rect, .. } | TrayIconEvent::Move { id, rect, .. } => {
-            if let Some(e) = find(&id) {
-                if flyout::shown_agent() != Some(e.agent) {
+            if let Some(e) = find(&id)
+                && flyout::shown_agent() != Some(e.agent) {
                     flyout::hover(to_rect(rect), flyout_content(e));
                 }
-            }
         }
         TrayIconEvent::Click { id, rect, button, button_state: MouseButtonState::Up, .. } => match button {
             MouseButton::Left => {
@@ -449,7 +448,7 @@ fn fill_menu(e: &Entry) {
                 Some(t) => format!("  ・リセット {}（{}）", fmt_reset(t), fmt_countdown(t)),
                 None => String::new(),
             };
-            let _ = menu.append(&info(format!("{}  残り {:.0}%{reset}", w.label, w.remaining)));
+            let _ = menu.append(&info(format!("{}  残り {}%{reset}", w.label, model::pct(w.remaining))));
         }
         if s.windows.is_empty() {
             let _ = menu.append(&info("使用中の枠はありません".into()));
@@ -458,14 +457,19 @@ fn fill_menu(e: &Entry) {
     }
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&MenuItem::with_id("refresh", "今すぐ更新", true, None));
-    let _ = menu.append(&CheckMenuItem::with_id(
-        "startup",
-        if cfg!(windows) { "Windows 起動時に開始" } else { "ログイン時に開始" },
-        true,
-        startup::is_enabled(),
-        None,
-    ));
+    if startup::managed_by_systemd() {
+        let _ = menu.append(&info("自動起動: systemd で管理中".into()));
+    } else {
+        let _ = menu.append(&CheckMenuItem::with_id(
+            "startup",
+            if cfg!(windows) { "Windows 起動時に開始" } else { "ログイン時に開始" },
+            true,
+            startup::is_enabled(),
+            None,
+        ));
+    }
     let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&info(concat!("agent-indicator v", env!("CARGO_PKG_VERSION")).into()));
     let _ = menu.append(&MenuItem::with_id("quit", "終了", true, None));
 }
 
@@ -506,6 +510,12 @@ fn acquire_single_instance() -> bool {
 
 /// `agent-indicator --once`: fetch every agent once and print the result (debug aid).
 fn print_once() {
+    // Release builds use the GUI subsystem and have no console of their own.
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
     for agent in Agent::ALL {
         match providers::fetch(agent) {
             Ok(s) => {
