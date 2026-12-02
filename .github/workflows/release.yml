@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test --release --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}"
+          $exe = "agent-indicator-$v-windows-x64.exe"
+          Copy-Item target/release/agent-indicator.exe $exe
+          $dir = "agent-indicator-$v-windows-x64"
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item target/release/agent-indicator.exe, README.md, LICENSE $dir
+          Compress-Archive -Path $dir -DestinationPath "$dir.zip"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            agent-indicator-*-windows-x64.exe
+            agent-indicator-*-windows-x64.zip
+          generate_release_notes: true
+
+  linux:
+    needs: windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install system libraries
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev
+      - name: Test
+        run: cargo test --release --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        run: |
+          d="agent-indicator-${GITHUB_REF_NAME}-linux-x64"
+          mkdir "$d" && cp target/release/agent-indicator README.md LICENSE "$d"/
+          tar czf "$d.tar.gz" "$d"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: agent-indicator-*-linux-x64.tar.gz
+
+  checksums:
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" -p 'agent-indicator-*'
+          sha256sum agent-indicator-* > SHA256SUMS.txt
+          gh release upload "$GITHUB_REF_NAME" SHA256SUMS.txt -R "$GITHUB_REPOSITORY" --clobber

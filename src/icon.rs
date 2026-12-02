@@ -1,0 +1,151 @@
+//! Tray icon rendering: circular gauges around an agent-colored center dot.
+//!
+//! Two windows (5h + weekly): outer ring = 5h, inner ring = weekly.
+//! One window kind only: a single thick ring. Arcs start at 12 o'clock and run clockwise,
+//! their length proportional to the remaining %.
+
+use std::f64::consts::TAU;
+
+use crate::model::{Agent, Kind, Snapshot, clamp_pct};
+
+pub const SIZE: u32 = 32;
+
+const SS: usize = 4; // supersampling per axis for anti-aliasing
+const CENTER: f64 = SIZE as f64 / 2.0;
+
+const EDGE: [u8; 4] = [40, 40, 40, 220];
+const TRACK: [u8; 4] = [128, 128, 128, 90];
+const GREEN: [u8; 4] = [52, 199, 89, 255];
+const YELLOW: [u8; 4] = [255, 204, 0, 255];
+const RED: [u8; 4] = [255, 59, 48, 255];
+const GRAY: [u8; 4] = [150, 150, 150, 255];
+
+struct Ring {
+    inner: f64,
+    outer: f64,
+    value: Option<f64>,
+}
+
+fn fill_color(pct: f64, gray: bool) -> [u8; 4] {
+    if gray {
+        GRAY
+    } else if pct > 50.0 {
+        GREEN
+    } else if pct >= 20.0 {
+        YELLOW
+    } else {
+        RED
+    }
+}
+
+/// Color of a single sample point, or None for transparent.
+fn sample(x: f64, y: f64, rings: &[Ring], dot_r: f64, dot: [u8; 4], gray: bool) -> Option<[u8; 4]> {
+    let (dx, dy) = (x - CENTER, y - CENTER);
+    let r = (dx * dx + dy * dy).sqrt();
+    if r <= dot_r {
+        return Some(dot);
+    }
+    if r <= dot_r + 1.0 {
+        return Some(EDGE); // outline so a light dot stays visible on light taskbars
+    }
+    for ring in rings {
+        if r >= ring.inner && r <= ring.outer {
+            // Clockwise angle from 12 o'clock, as a fraction 0..1.
+            let frac = (dx.atan2(-dy).rem_euclid(TAU)) / TAU;
+            return Some(match ring.value {
+                Some(v) if frac < clamp_pct(v) / 100.0 => fill_color(clamp_pct(v), gray),
+                _ => TRACK,
+            });
+        }
+    }
+    None
+}
+
+/// Render a SIZE x SIZE RGBA icon.
+pub fn render(agent: Agent, snap: Option<&Snapshot>, stale: bool) -> Vec<u8> {
+    let gray = stale || snap.is_none();
+    let five = snap.and_then(|s| s.min_of(Kind::FiveHour));
+    let week = snap.and_then(|s| s.min_of(Kind::Weekly));
+    let other = snap.and_then(|s| s.min_of(Kind::Other));
+
+    let (rings, dot_r) = match (five, week) {
+        (Some(_), Some(_)) => (
+            vec![
+                Ring { inner: 12.0, outer: 15.8, value: five },
+                Ring { inner: 7.4, outer: 11.0, value: week },
+            ],
+            5.2,
+        ),
+        (single @ Some(_), None) | (None, single @ Some(_)) => {
+            (vec![Ring { inner: 10.0, outer: 15.8, value: single }], 6.5)
+        }
+        (None, None) => (vec![Ring { inner: 10.0, outer: 15.8, value: other }], 6.5),
+    };
+
+    let [r, g, b] = agent.color();
+    let dot = [r, g, b, 255];
+    let mut buf = vec![0u8; (SIZE * SIZE * 4) as usize];
+    let n = (SS * SS) as f64;
+
+    for py in 0..SIZE as usize {
+        for px in 0..SIZE as usize {
+            // Accumulate premultiplied color over sub-samples.
+            let mut acc = [0f64; 4];
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let x = px as f64 + (sx as f64 + 0.5) / SS as f64;
+                    let y = py as f64 + (sy as f64 + 0.5) / SS as f64;
+                    if let Some(c) = sample(x, y, &rings, dot_r, dot, gray) {
+                        let a = c[3] as f64 / 255.0;
+                        acc[0] += c[0] as f64 * a;
+                        acc[1] += c[1] as f64 * a;
+                        acc[2] += c[2] as f64 * a;
+                        acc[3] += a;
+                    }
+                }
+            }
+            let i = (py * SIZE as usize + px) * 4;
+            if acc[3] > 0.0 {
+                for k in 0..3 {
+                    buf[i + k] = (acc[k] / acc[3]).round() as u8;
+                }
+                buf[i + 3] = (acc[3] / n * 255.0).round() as u8;
+            }
+        }
+    }
+    buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Window;
+
+    fn snap(kind: Kind, remaining: f64) -> Snapshot {
+        Snapshot::new(None, vec![Window { label: "test".into(), kind, remaining, resets_at: None }])
+    }
+
+    fn count(buf: &[u8], c: [u8; 4]) -> usize {
+        buf.chunks_exact(4).filter(|p| *p == &c[..]).count()
+    }
+
+    #[test]
+    fn buffer_length() {
+        let expected = (SIZE * SIZE * 4) as usize;
+        let s = snap(Kind::FiveHour, 42.0);
+        for agent in Agent::ALL {
+            assert_eq!(render(agent, None, false).len(), expected);
+            assert_eq!(render(agent, Some(&s), false).len(), expected);
+            assert_eq!(render(agent, Some(&s), true).len(), expected);
+        }
+    }
+
+    #[test]
+    fn arc_length_follows_remaining() {
+        let full = count(&render(Agent::Claude, Some(&snap(Kind::FiveHour, 100.0)), false), GREEN);
+        let most = count(&render(Agent::Claude, Some(&snap(Kind::FiveHour, 75.0)), false), GREEN);
+        let empty = count(&render(Agent::Claude, Some(&snap(Kind::FiveHour, 0.0)), false), GREEN);
+        assert!(full > most && most > 0);
+        assert_eq!(empty, 0);
+    }
+}

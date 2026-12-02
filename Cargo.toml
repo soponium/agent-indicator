@@ -1,0 +1,28 @@
+[package]
+name = "agent-indicator"
+version = "0.1.0"
+edition = "2024"
+description = "System tray indicator for the remaining rate limits of Codex, Claude Code and Antigravity"
+license = "MIT"
+repository = "https://github.com/soponium/agent-indicator"
+readme = "README.md"
+keywords = ["tray", "claude", "codex", "rate-limit", "indicator"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+chrono = "0.4.45"
+serde_json = "1.0.154"
+tao = "0.38.0"
+tray-icon = "0.27.0"
+ureq = { version = "3.5.2", features = ["json"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_Security", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse"] }
+winreg = "0.56.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = true
+strip = true

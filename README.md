@@ -1,0 +1,133 @@
+# agent-indicator
+
+AI コーディングエージェントの**レート制限の残り**（5時間枠・週間枠など）を、
+タスクトレイに円形インジケーターで常時表示する常駐ツールです。Windows / Linux（Nix 対応）。
+
+Shows the remaining rate limits (5-hour / weekly windows) of **Codex**, **Claude Code** and
+**Antigravity** as circular gauges in the system tray. Windows and Linux (with a Nix flake).
+
+| トレイアイコン | 拡張インジケーター（Windows） |
+|---|---|
+| ![tray icons](docs/tray-icons.png) | ![flyout](docs/flyout.png) |
+
+## 機能
+
+- エージェントごとに1つのトレイアイコン。中心の丸の色でエージェントを区別
+  （Claude＝オレンジ、Antigravity＝青、Codex＝白）。
+- **外側リング＝5時間枠、内側リング＝週間枠**の残り。12時から時計回りに残り%ぶん弧が伸びる。
+  残り 50% 超＝緑 / 20–50%＝黄 / 20% 未満＝赤 / 取得エラー＝灰。
+- 一切使っていない枠（残り100%）は表示しない。使っている枠が無いエージェントはアイコンごと隠れる。
+- **Windows**：アイコンにカーソルを合わせると拡張インジケーター（枠ごとのゲージ・残り%・リセット時刻と残り時間）を表示。
+  左クリックで固定表示。
+- 右クリックメニュー：枠ごとの詳細 / 今すぐ更新 / ログイン時に起動 / 終了。
+- 5分ごとに更新。リセット時刻の直後にも再取得。スリープ復帰・エラー時のバックオフに対応。
+
+## データの取得方法
+
+各ツールの**公式 CLI か、そのツール自身のログイン情報**を使います。取得のためにトークンを消費することはありません。
+
+| エージェント | 方法 |
+|---|---|
+| Codex | `codex app-server`（JSON-RPC）の `account/rateLimits/read` |
+| Claude Code | `~/.claude/.credentials.json` の OAuth トークンで `https://api.anthropic.com/api/oauth/usage` を取得 |
+| Antigravity | `agy --output-format json -p /usage` |
+
+- 認証情報は**読むだけ**で、保存・ログ出力・外部送信はしません。通信先は `api.anthropic.com` のみです。
+- `codex` / `agy` は `PATH` 上にある必要があります。インストールしていないエージェントは表示されません（エラーアイコンになる場合は右クリックで内容を確認できます）。
+- Claude の使用量 API と `agy /usage` は**非公開・非公式**のインターフェースです。各ツールの更新で動かなくなる可能性があります。
+
+> 本ツールは非公式のものであり、OpenAI・Anthropic・Google とは関係ありません。
+
+## インストール
+
+### Windows（ダウンロード）
+
+[Releases](https://github.com/soponium/agent-indicator/releases/latest) から
+`agent-indicator-<バージョン>-windows-x64.exe` をダウンロードして実行するだけです（インストール不要の単体 exe）。
+
+1. exe を好きな場所（例：`%LOCALAPPDATA%\Programsgent-indicator\`）に置いて起動
+2. 右クリックメニューの「Windows 起動時に開始」で自動起動を ON
+3. やめるときは同メニューで自動起動を OFF にしてから「終了」し、exe を削除
+
+> 署名していない exe のため、初回起動時に Microsoft Defender SmartScreen の警告が出ることがあります。
+> 「詳細情報」→「実行」で起動できます。不安な場合は下記の手順でソースからビルドしてください。
+> 配布物は GitHub Actions がこのリポジトリのソースからビルドしたもので、`SHA256SUMS.txt` でハッシュを確認できます。
+
+### Windows（ソースからビルド）
+
+[Rust](https://rustup.rs/)（MSVC ツールチェーン）を入れてからビルドします。
+
+```powershell
+git clone https://github.com/soponium/agent-indicator
+cd agent-indicator
+cargo build --release
+.\target\release\agent-indicator.exe
+```
+
+右クリックメニューの「Windows 起動時に開始」で自動起動を設定できます。
+Windows 11 で新しいアイコンが `^` の中に隠れないよう、初回だけタスクバーに表示する設定を行います
+（あとで隠した場合はその設定を尊重します）。
+
+### Nix / NixOS
+
+```sh
+# その場で起動
+nix run github:soponium/agent-indicator
+
+# プロファイルに入れる
+nix profile install github:soponium/agent-indicator
+```
+
+flake の入力として使う場合：
+
+```nix
+{
+  inputs.agent-indicator.url = "github:soponium/agent-indicator";
+
+  # NixOS / home-manager の設定内で
+  environment.systemPackages = [ inputs.agent-indicator.packages.${pkgs.system}.default ];
+  # または overlay: nixpkgs.overlays = [ inputs.agent-indicator.overlays.default ];
+}
+```
+
+開発用シェル：`nix develop` → `cargo run`
+
+### その他の Linux
+
+[Releases](https://github.com/soponium/agent-indicator/releases/latest) の
+`agent-indicator-<バージョン>-linux-x64.tar.gz`（x86_64、Ubuntu でビルド）も使えます。
+実行には GTK3 と libayatana-appindicator3 が必要です（例：`sudo apt install libgtk-3-0 libayatana-appindicator3-1`）。
+
+ソースからビルドする場合は、GTK3 と libayatana-appindicator（または libappindicator3）の開発パッケージが必要です。
+
+```sh
+# Debian / Ubuntu
+sudo apt install build-essential pkg-config libgtk-3-dev libayatana-appindicator3-dev
+cargo build --release
+./target/release/agent-indicator
+```
+
+### Linux での注意
+
+- トレイは StatusNotifierItem / AppIndicator を使います。**GNOME では
+  [AppIndicator 拡張](https://extensions.gnome.org/extension/615/appindicator-support/) が必要**です
+  （KDE Plasma・Xfce・waybar の tray などはそのままで表示されます）。
+- Linux のトレイはホバー・クリックのイベントを通知しないため、拡張インジケーターは Windows のみです。
+  同じ情報はアイコンのメニューに表示されます。
+- 「ログイン時に起動」は `~/.config/autostart/agent-indicator.desktop` を作成します。
+  NixOS / home-manager では、代わりに systemd ユーザーサービスや `xdg.autostart` で起動してもかまいません。
+
+## デバッグ
+
+```sh
+agent-indicator --once   # 全エージェントを1回取得して標準出力に表示（Windows はデバッグビルドで）
+```
+
+## 開発
+
+- 仕様書：[SPEC.md](SPEC.md)
+- テスト：`cargo test`
+
+## License
+
+[MIT](LICENSE)
