@@ -65,6 +65,8 @@ pub enum FetchError {
     Auth(String),
     /// HTTP 429 from the vendor.
     RateLimited,
+    /// The agent's CLI / config is not on this machine: its icon is hidden.
+    NotInstalled,
     Other(String),
 }
 
@@ -73,6 +75,7 @@ impl FetchError {
         match self {
             FetchError::Auth(m) => format!("要ログイン: {m}"),
             FetchError::RateLimited => "取得制限中 (429)".into(),
+            FetchError::NotInstalled => "見つかりません（未インストール）".into(),
             FetchError::Other(m) => format!("エラー: {m}"),
         }
     }

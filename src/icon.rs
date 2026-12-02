@@ -79,7 +79,11 @@ pub fn render(agent: Agent, snap: Option<&Snapshot>, stale: bool) -> Vec<u8> {
         (single @ Some(_), None) | (None, single @ Some(_)) => {
             (vec![Ring { inner: 10.0, outer: 15.8, value: single }], 6.5)
         }
-        (None, None) => (vec![Ring { inner: 10.0, outer: 15.8, value: other }], 6.5),
+        // Only the fallback icon has no used window: draw it full, not like 0%.
+        (None, None) => {
+            let unused = snap.is_some_and(|s| s.windows.is_empty());
+            (vec![Ring { inner: 10.0, outer: 15.8, value: if unused { Some(100.0) } else { other } }], 6.5)
+        }
     };
 
     let [r, g, b] = agent.color();

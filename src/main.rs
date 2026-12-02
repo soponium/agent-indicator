@@ -77,6 +77,8 @@ struct Entry {
     menu: Menu,
     last: Option<Snapshot>,
     error: Option<FetchError>,
+    /// Whether the tray icon is currently visible (avoids redundant Shell_NotifyIcon calls).
+    shown: bool,
     refresh: Sender<()>,
 }
 
@@ -113,7 +115,7 @@ fn main() {
             let (tx, rx) = mpsc::channel();
             let p = proxy.clone();
             std::thread::spawn(move || worker(agent, p, rx));
-            Entry { agent, tray: None, menu: Menu::new(), last: None, error: None, refresh: tx }
+            Entry { agent, tray: None, menu: Menu::new(), last: None, error: None, shown: false, refresh: tx }
         })
         .collect();
 
@@ -131,20 +133,30 @@ fn main() {
                         }
                         Err(err) => e.error = Some(err),
                     }
-                    let show = should_show(e);
-                    if flyout::shown_agent() == Some(agent) {
+                    refresh_tray(e);
+                }
+                let mut created = false;
+                let vis = visibility(&entries);
+                for (e, show) in entries.iter_mut().zip(vis) {
+                    if flyout::shown_agent() == Some(e.agent) {
                         if show { flyout::update(flyout_content(e)) } else { flyout::hide() }
                     }
                     if let Some(tray) = &e.tray {
-                        refresh_tray(e);
-                        let _ = tray.set_visible(show);
+                        if e.shown != show {
+                            let _ = tray.set_visible(show);
+                            e.shown = show;
+                        }
                     } else if show && ensure_tray(e) {
-                        // Explorer creates the per-icon settings shortly after the icon appears.
-                        std::thread::spawn(|| {
-                            std::thread::sleep(Duration::from_secs(3));
-                            startup::promote_tray_icons();
-                        });
+                        e.shown = true;
+                        created = true;
                     }
+                }
+                if created {
+                    // Explorer creates the per-icon settings shortly after the icon appears.
+                    std::thread::spawn(|| {
+                        std::thread::sleep(Duration::from_secs(3));
+                        startup::promote_tray_icons();
+                    });
                 }
             }
             Event::UserEvent(UserEvent::Menu(id)) => match id.as_str() {
@@ -184,7 +196,7 @@ fn worker(agent: Agent, proxy: EventLoopProxy<UserEvent>, refresh: Receiver<()>)
                     .map(|d| d + RESET_GRACE);
                 until_reset.map_or(BASE_INTERVAL, |d| d.min(BASE_INTERVAL)).max(MIN_INTERVAL)
             }
-            Err(FetchError::Auth(_)) => AUTH_INTERVAL,
+            Err(FetchError::Auth(_) | FetchError::NotInstalled) => AUTH_INTERVAL,
             Err(FetchError::RateLimited) => RATE_LIMIT_INTERVAL,
             Err(FetchError::Other(_)) => {
                 failures = failures.saturating_add(1);
@@ -208,9 +220,13 @@ fn tick_ms() -> u64 {
 
 #[cfg(unix)]
 fn tick_ms() -> u64 {
+    #[cfg(target_os = "linux")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+    #[cfg(not(target_os = "linux"))]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // CLOCK_BOOTTIME keeps counting during suspend, like GetTickCount64.
-    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+    unsafe { libc::clock_gettime(CLOCK, &mut ts) };
     ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
 }
 
@@ -230,7 +246,7 @@ fn wait(delay: Duration, refresh: &Receiver<()>) -> bool {
             }
             Err(RecvTimeoutError::Disconnected) => return false,
             Err(RecvTimeoutError::Timeout) => {
-                let slept = Duration::from_millis(tick_ms() - now);
+                let slept = Duration::from_millis(tick_ms().saturating_sub(now));
                 if slept > step + Duration::from_secs(90) {
                     // Resumed from sleep: give the network a moment, then fetch.
                     std::thread::sleep(RESUME_DELAY);
@@ -241,9 +257,30 @@ fn wait(delay: Duration, refresh: &Receiver<()>) -> bool {
     }
 }
 
-/// Hidden when every window is unused; errors stay visible so problems are noticed.
+fn not_installed(e: &Entry) -> bool {
+    matches!(e.error, Some(FetchError::NotInstalled))
+}
+
+/// Hidden when every window is unused or the agent is not installed; other errors stay
+/// visible so problems are noticed.
 fn should_show(e: &Entry) -> bool {
+    if not_installed(e) {
+        return false;
+    }
     e.error.is_some() || e.last.as_ref().is_some_and(|s| !s.windows.is_empty())
+}
+
+/// Per-entry visibility. Once every agent has reported, at least one icon always stays
+/// (preferring an installed agent) so the menu — refresh, autostart, quit — is reachable.
+fn visibility(entries: &[Entry]) -> Vec<bool> {
+    let mut v: Vec<bool> = entries.iter().map(should_show).collect();
+    let all_reported = entries.iter().all(|e| e.last.is_some() || e.error.is_some());
+    if all_reported && !v.contains(&true) {
+        if let Some(i) = entries.iter().position(|e| !not_installed(e)).or((!v.is_empty()).then_some(0)) {
+            v[i] = true;
+        }
+    }
+    v
 }
 
 /// Creates the tray icon if it does not exist yet (creation can fail at logon while Explorer
@@ -259,14 +296,39 @@ fn ensure_tray(e: &mut Entry) -> bool {
         .with_menu_on_left_click(false)
         .with_menu(Box::new(e.menu.clone()))
         .build()
+        .map_err(|err| eprintln!("agent-indicator: tray icon for {} failed: {err}", e.agent.key()))
         .ok();
+    if let Some(tray) = &e.tray {
+        set_tooltip(tray, e);
+    }
     e.tray.is_some()
 }
 
 fn refresh_tray(e: &Entry) {
     let Some(tray) = &e.tray else { return };
     let _ = tray.set_icon(Some(make_icon(e)));
+    set_tooltip(tray, e);
     fill_menu(e);
+}
+
+/// Linux has no hover flyout, so trays that show tooltips (KDE, waybar) get a one-line summary.
+/// Windows sets none: it would cover the flyout.
+#[cfg(windows)]
+fn set_tooltip(_: &TrayIcon, _: &Entry) {}
+
+#[cfg(not(windows))]
+fn set_tooltip(tray: &TrayIcon, e: &Entry) {
+    let mut parts = vec![title(e)];
+    if let Some(s) = &e.last {
+        parts.extend(s.windows.iter().map(|w| format!("{} {:.0}%", w.label, w.remaining)));
+        if s.windows.is_empty() {
+            parts.push("使用中の枠なし".into());
+        }
+    }
+    if let Some(err) = &e.error {
+        parts.push(format!("⚠ {}", err.message()));
+    }
+    let _ = tray.set_tooltip(Some(parts.join(" / ")));
 }
 
 /// Hover shows the expanded indicator, left click pins it, right click (menu) closes it.
@@ -309,7 +371,7 @@ fn long_label(label: &str) -> String {
 }
 
 fn flyout_content(e: &Entry) -> flyout::Content {
-    let rows = e
+    let rows: Vec<flyout::Row> = e
         .last
         .iter()
         .flat_map(|s| &s.windows)
@@ -326,6 +388,7 @@ fn flyout_content(e: &Entry) -> flyout::Content {
     let footer = match (&e.error, &updated) {
         (Some(err), Some(t)) => format!("⚠ {}（前回 {t}）", err.message()),
         (Some(err), None) => format!("⚠ {}", err.message()),
+        (None, Some(t)) if rows.is_empty() => format!("使用中の枠はありません　・更新 {t}"),
         (None, Some(t)) => format!("更新 {t}　・右クリックでメニュー"),
         (None, None) => "取得中…".into(),
     };
@@ -388,13 +451,16 @@ fn fill_menu(e: &Entry) {
             };
             let _ = menu.append(&info(format!("{}  残り {:.0}%{reset}", w.label, w.remaining)));
         }
+        if s.windows.is_empty() {
+            let _ = menu.append(&info("使用中の枠はありません".into()));
+        }
         let _ = menu.append(&info(format!("更新: {}", s.fetched_at.format("%H:%M"))));
     }
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&MenuItem::with_id("refresh", "今すぐ更新", true, None));
     let _ = menu.append(&CheckMenuItem::with_id(
         "startup",
-        "Windows 起動時に開始",
+        if cfg!(windows) { "Windows 起動時に開始" } else { "ログイン時に開始" },
         true,
         startup::is_enabled(),
         None,
@@ -427,7 +493,7 @@ fn acquire_single_instance() -> bool {
         .create(true)
         .truncate(false)
         .write(true)
-        .open(dir.join("agent-indicator.lock"))
+        .open(dir.join(format!("agent-indicator-{}.lock", unsafe { libc::geteuid() })))
     else {
         return true; // cannot lock: run anyway rather than not at all
     };
@@ -451,5 +517,59 @@ fn print_once() {
             }
             Err(e) => println!("{}: {}", agent.name(), e.message()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(agent: Agent, last: Option<Snapshot>, error: Option<FetchError>) -> Entry {
+        let (tx, _rx) = mpsc::channel();
+        Entry { agent, tray: None, menu: Menu::new(), last, error, shown: false, refresh: tx }
+    }
+
+    fn unused() -> Option<Snapshot> {
+        Some(Snapshot::new(None, vec![]))
+    }
+
+    #[test]
+    fn codex_only_keeps_one_icon() {
+        let es = [
+            entry(Agent::Codex, unused(), None),
+            entry(Agent::Claude, None, Some(FetchError::NotInstalled)),
+            entry(Agent::Antigravity, None, Some(FetchError::NotInstalled)),
+        ];
+        assert_eq!(visibility(&es), [true, false, false]);
+    }
+
+    #[test]
+    fn errors_show_but_not_installed_hides() {
+        let es = [
+            entry(Agent::Codex, None, Some(FetchError::Auth("x".into()))),
+            entry(Agent::Claude, None, Some(FetchError::NotInstalled)),
+            entry(Agent::Antigravity, unused(), None),
+        ];
+        assert_eq!(visibility(&es), [true, false, false]);
+    }
+
+    #[test]
+    fn no_fallback_until_all_reported() {
+        let es = [
+            entry(Agent::Codex, unused(), None),
+            entry(Agent::Claude, None, None),
+            entry(Agent::Antigravity, None, Some(FetchError::NotInstalled)),
+        ];
+        assert_eq!(visibility(&es), [false, false, false]);
+    }
+
+    #[test]
+    fn nothing_installed_still_shows_one() {
+        let es = [
+            entry(Agent::Codex, None, Some(FetchError::NotInstalled)),
+            entry(Agent::Claude, None, Some(FetchError::NotInstalled)),
+            entry(Agent::Antigravity, None, Some(FetchError::NotInstalled)),
+        ];
+        assert_eq!(visibility(&es), [true, false, false]);
     }
 }

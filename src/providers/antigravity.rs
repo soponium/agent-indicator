@@ -9,8 +9,7 @@ use crate::model::{FetchError, Kind, Snapshot, Window, clamp_pct};
 pub fn fetch() -> Result<Snapshot, FetchError> {
     let line = process::run_until_line("agy", &["--output-format", "json", "-p", "/usage"], &[], |l| {
         l.trim_start().starts_with('{')
-    })
-    .map_err(FetchError::Other)?;
+    })?;
     parse(&line)
 }
 

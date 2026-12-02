@@ -33,7 +33,12 @@ Shows the remaining rate limits (5-hour / weekly windows) of **Codex**, **Claude
 | Antigravity | `agy --output-format json -p /usage` |
 
 - 認証情報は**読むだけ**で、保存・ログ出力・外部送信はしません。通信先は `api.anthropic.com` のみです。
-- `codex` / `agy` は `PATH` 上にある必要があります。インストールしていないエージェントは表示されません（エラーアイコンになる場合は右クリックで内容を確認できます）。
+- インストールしていないエージェント（`codex` / `agy` コマンドや `~/.claude` が無いもの）は表示されません。
+  Codex だけ、Claude Code だけ、といった使い方でもそのまま動きます。
+  ログイン切れなどのエラーは灰色のアイコンで表示され、右クリックで内容を確認できます。
+- 全エージェントが「未使用」や「未インストール」でも、メニュー（更新・終了）を開けるよう、アイコンは最低1つ残ります。
+- `codex` / `agy` は `PATH` に加え、`~/.nix-profile/bin`・`/etc/profiles/per-user/$USER/bin`・`/run/current-system/sw/bin`・
+  `~/.local/bin`・`~/.npm-global/bin` も探します（Windows では npm の `codex.cmd` も可）。
 - Claude の使用量 API と `agy /usage` は**非公開・非公式**のインターフェースです。各ツールの更新で動かなくなる可能性があります。
 
 > 本ツールは非公式のものであり、OpenAI・Anthropic・Google とは関係ありません。
@@ -113,8 +118,10 @@ cargo build --release
   [AppIndicator 拡張](https://extensions.gnome.org/extension/615/appindicator-support/) が必要**です
   （KDE Plasma・Xfce・waybar の tray などはそのままで表示されます）。
 - Linux のトレイはホバー・クリックのイベントを通知しないため、拡張インジケーターは Windows のみです。
-  同じ情報はアイコンのメニューに表示されます。
-- 「ログイン時に起動」は `~/.config/autostart/agent-indicator.desktop` を作成します。
+  同じ情報はアイコンのメニューと、ツールチップ（KDE Plasma・waybar など対応トレイのみ）に表示されます。
+- 「ログイン時に開始」は `~/.config/autostart/agent-indicator.desktop` を作成します。
+  Nix でインストールした場合は、更新で変わらないプロファイル側のパス（`/etc/profiles/per-user/$USER/bin` など）を書き込みます。
+  素の Hyprland など XDG autostart を実行しない環境では、`exec-once = agent-indicator` などで起動してください。
   NixOS / home-manager では、代わりに systemd ユーザーサービスや `xdg.autostart` で起動してもかまいません。
 
 ## デバッグ

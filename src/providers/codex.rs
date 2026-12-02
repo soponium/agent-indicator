@@ -13,17 +13,17 @@ const READ: &str = r#"{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read"
 pub fn fetch() -> Result<Snapshot, FetchError> {
     let line = process::run_until_line("codex", &["app-server"], &[INIT, INITIALIZED, READ], |l| {
         serde_json::from_str::<Value>(l).is_ok_and(|v| v.get("id").and_then(Value::as_i64) == Some(2))
-    })
-    .map_err(FetchError::Other)?;
+    })?;
     parse(&line)
 }
 
 fn parse(line: &str) -> Result<Snapshot, FetchError> {
     let v: Value = serde_json::from_str(line).map_err(|e| FetchError::Other(e.to_string()))?;
-    if let Some(err) = v.get("error") {
+    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
         let msg = err.get("message").and_then(Value::as_str).unwrap_or("unknown").to_string();
         let lower = msg.to_lowercase();
-        return Err(if lower.contains("auth") || lower.contains("login") {
+        let auth = ["auth", "login", "logged in", "sign in", "signed in", "unauthorized"];
+        return Err(if auth.iter().any(|k| lower.contains(k)) {
             FetchError::Auth(msg)
         } else {
             FetchError::Other(msg)

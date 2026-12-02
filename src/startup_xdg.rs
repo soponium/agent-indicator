@@ -10,14 +10,49 @@ fn desktop_file() -> Option<PathBuf> {
     Some(config.join("autostart").join("agent-indicator.desktop"))
 }
 
-/// Nix store paths change on every update, so refer to the binary by name there.
+/// Nix store paths change on every update and get garbage-collected, so for a Nix build look
+/// for a stable profile symlink (NixOS system / home-manager / `nix profile`) and write its
+/// absolute path: the autostart environment's PATH may not include those profiles, and a
+/// `nix shell` PATH entry would be gone at next login. A bare `nix run` has no stable path;
+/// the store path is the best we can do there.
 fn exec() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
-    let exe = exe.to_string_lossy();
-    if exe.starts_with("/nix/store/") {
-        Some("agent-indicator".into())
+    let path = if exe.starts_with("/nix/store/") {
+        crate::providers::extra_dirs()
+            .into_iter()
+            .map(|d| d.join("agent-indicator"))
+            .find(|p| p.is_file())
+            .unwrap_or(exe)
     } else {
-        Some(format!("\"{}\"", exe.replace('"', "\\\"")))
+        exe
+    };
+    Some(quote(&path.to_string_lossy()))
+}
+
+/// Quotes an argument for a Desktop Entry `Exec=` key (spec: "Exec key" + string escaping).
+fn quote(arg: &str) -> String {
+    let mut s = String::from("\"");
+    for ch in arg.chars() {
+        match ch {
+            '"' | '`' | '$' => {
+                s.push('\\');
+                s.push(ch);
+            }
+            // Backslash is escaped twice: once for the quoting rule, once for the string value.
+            '\\' => s.push_str("\\\\\\\\"),
+            '%' => s.push_str("%%"),
+            _ => s.push(ch),
+        }
+    }
+    s.push('"');
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn quote_escapes() {
+        assert_eq!(super::quote("/a b/$x%"), "\"/a b/\\$x%%\"");
     }
 }
 

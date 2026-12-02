@@ -1,10 +1,13 @@
 //! Runs CLI child processes hidden, with a timeout, and kills the whole process tree afterwards
 //! (Windows: kill-on-close Job Object, Unix: process group).
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+use crate::model::FetchError;
 
 pub const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -72,6 +75,14 @@ mod tree {
 
     pub fn configure(cmd: &mut Command) {
         cmd.process_group(0); // own group, so the whole tree can be killed at once
+        // If we exit (quit, logout, crash) mid-fetch, the kernel kills the child too.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
     }
 
     pub struct Tree(i32);
@@ -91,6 +102,82 @@ mod tree {
     }
 }
 
+/// Directories a CLI may live in that a login session's PATH can miss (XDG autostart on
+/// NixOS does not read shell rc files). Also appended to the child's PATH so that npm's
+/// `#!/usr/bin/env node` wrappers find `node`.
+#[cfg(unix)]
+pub(crate) fn extra_dirs() -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".local/state")));
+    let user = std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).unwrap_or_default();
+    let mut d = Vec::new();
+    if let Some(s) = state {
+        d.push(s.join("nix/profile/bin"));
+    }
+    if let Some(h) = &home {
+        for rel in [
+            ".nix-profile/bin",
+            ".local/bin",
+            ".npm-global/bin",
+            ".local/share/pnpm",
+            ".volta/bin",
+            ".local/share/mise/shims",
+            ".bun/bin",
+            ".cargo/bin",
+        ] {
+            d.push(h.join(rel));
+        }
+    }
+    if !user.is_empty() {
+        d.push(PathBuf::from(format!("/etc/profiles/per-user/{user}/bin")));
+    }
+    d.push(PathBuf::from("/run/current-system/sw/bin"));
+    d.push(PathBuf::from("/usr/local/bin"));
+    d
+}
+
+/// Windows also tries npm's `.cmd` shims.
+fn candidates(program: &str) -> Vec<PathBuf> {
+    let mut c = vec![PathBuf::from(program)];
+    #[cfg(windows)]
+    c.push(PathBuf::from(format!("{program}.cmd")));
+    #[cfg(unix)]
+    c.extend(extra_dirs().into_iter().map(|d| d.join(program)));
+    c
+}
+
+#[cfg(unix)]
+fn child_path() -> Option<std::ffi::OsString> {
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::env::split_paths(&current).chain(extra_dirs());
+    std::env::join_paths(dirs).ok()
+}
+
+fn spawn(program: &str, args: &[&str]) -> Result<Child, FetchError> {
+    for path in candidates(program) {
+        let mut cmd = Command::new(&path);
+        #[cfg(unix)]
+        if let Some(p) = child_path() {
+            cmd.env("PATH", p);
+        }
+        cmd.args(args)
+            .current_dir(std::env::temp_dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        tree::configure(&mut cmd);
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(FetchError::Other(format!("{program} を起動できません ({e})"))),
+        }
+    }
+    Err(FetchError::NotInstalled)
+}
+
 /// Spawns `program args...`, writes `stdin_lines`, and returns the first stdout line
 /// for which `accept` returns true. The process tree is killed afterwards.
 pub fn run_until_line(
@@ -98,15 +185,8 @@ pub fn run_until_line(
     args: &[&str],
     stdin_lines: &[&str],
     accept: impl Fn(&str) -> bool,
-) -> Result<String, String> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(std::env::temp_dir())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    tree::configure(&mut cmd);
-    let mut child: Child = cmd.spawn().map_err(|e| format!("{program} を起動できません ({e})"))?;
+) -> Result<String, FetchError> {
+    let mut child = spawn(program, args)?;
     let job = tree::Tree::attach(&child);
 
     // Keep stdin open until we are done: JSON-RPC servers exit on EOF.
@@ -142,16 +222,16 @@ pub fn run_until_line(
     let result = loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            break Err(format!("{program} がタイムアウトしました"));
+            break Err(FetchError::Other(format!("{program} がタイムアウトしました")));
         }
         match rx.recv_timeout(left) {
             Ok(line) if accept(&line) => break Ok(line),
             Ok(_) => continue,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                break Err(format!("{program} がタイムアウトしました"));
+                break Err(FetchError::Other(format!("{program} がタイムアウトしました")));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                break Err(format!("{program} が応答せずに終了しました"));
+                break Err(FetchError::Other(format!("{program} が応答せずに終了しました")));
             }
         }
     };

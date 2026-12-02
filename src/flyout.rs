@@ -477,6 +477,8 @@ unsafe fn paint(target: HDC, w: i32, h: i32, c: &Content, s: f64) {
         let f_pct = font(12.0 * s, FW_BOLD as i32);
         let f_small = font(12.0 * s, FW_NORMAL as i32);
         let inner_w = WIDTH - PAD * 2.0;
+        // Restored before the fonts are deleted: a font still selected into a DC is not freed.
+        let old_font = SelectObject(mem, f_title as HGDIOBJ);
 
         text(mem, &c.title, f_title, th.text, r(PAD + 20.0, PAD, inner_w - 20.0, HEADER, s), DT_LEFT | DT_VCENTER);
         for (i, row) in c.rows.iter().enumerate() {
@@ -492,6 +494,7 @@ unsafe fn paint(target: HDC, w: i32, h: i32, c: &Content, s: f64) {
 
         BitBlt(target, 0, 0, w, h, mem, 0, 0, SRCCOPY);
 
+        SelectObject(mem, old_font);
         SelectObject(mem, old_bmp);
         for f in [f_title, f_label, f_pct, f_small] {
             DeleteObject(f as HGDIOBJ);

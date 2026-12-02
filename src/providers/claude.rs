@@ -33,6 +33,7 @@ fn credentials_path() -> Option<PathBuf> {
 pub fn fetch() -> Result<Snapshot, FetchError> {
     let path = credentials_path().ok_or_else(|| FetchError::Other("ホームディレクトリが不明".into()))?;
     let text = std::fs::read_to_string(&path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound if !path.parent().is_some_and(|d| d.exists()) => FetchError::NotInstalled,
         std::io::ErrorKind::NotFound => FetchError::Auth("認証ファイルがありません".into()),
         // e.g. a sharing violation while Claude Code rewrites the file: retry soon.
         _ => FetchError::Other("認証ファイルを読めません".into()),

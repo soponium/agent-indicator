@@ -3,6 +3,9 @@ mod claude;
 mod codex;
 mod process;
 
+#[cfg(unix)]
+pub(crate) use process::extra_dirs;
+
 use crate::model::{Agent, FetchError, Kind, Snapshot};
 
 pub fn fetch(agent: Agent) -> Result<Snapshot, FetchError> {

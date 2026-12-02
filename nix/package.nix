@@ -2,13 +2,14 @@
   lib,
   rustPlatform,
   pkg-config,
+  dbus,
   gtk3,
   libayatana-appindicator,
 }:
 
 rustPlatform.buildRustPackage {
   pname = "agent-indicator";
-  version = "0.1.0";
+  version = "0.1.1";
 
   src = lib.fileset.toSource {
     root = ../.;
@@ -23,6 +24,7 @@ rustPlatform.buildRustPackage {
 
   nativeBuildInputs = [ pkg-config ];
   buildInputs = [
+    dbus
     gtk3
     libayatana-appindicator
   ];
