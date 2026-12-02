@@ -3,18 +3,6 @@
 use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
 
-#[cfg(test)]
-mod tests {
-    use super::same_exe;
-
-    #[test]
-    fn matches_known_folder_paths() {
-        assert!(same_exe(r"C:\a\b.exe", r"c:\A\B.exe"));
-        assert!(same_exe(r"{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}\Tool\b.exe", r"C:\Users\x\AppData\Local\Tool\b.exe"));
-        assert!(!same_exe(r"{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}\Other\b.exe", r"C:\Users\x\AppData\Local\Tool\b.exe"));
-    }
-}
-
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE: &str = "AgentIndicator";
 
@@ -76,4 +64,16 @@ pub fn set_enabled(enable: bool) {
 
 pub fn managed_by_systemd() -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_exe;
+
+    #[test]
+    fn matches_known_folder_paths() {
+        assert!(same_exe(r"C:\a\b.exe", r"c:\A\B.exe"));
+        assert!(same_exe(r"{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}\Tool\b.exe", r"C:\Users\x\AppData\Local\Tool\b.exe"));
+        assert!(!same_exe(r"{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}\Other\b.exe", r"C:\Users\x\AppData\Local\Tool\b.exe"));
+    }
 }

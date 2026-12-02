@@ -136,7 +136,7 @@ mod tests {
     }
 
     fn count(buf: &[u8], c: [u8; 4]) -> usize {
-        buf.chunks_exact(4).filter(|p| *p == &c[..]).count()
+        buf.as_chunks::<4>().0.iter().filter(|p| **p == c).count()
     }
 
     #[test]
