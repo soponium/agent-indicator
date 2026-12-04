@@ -19,6 +19,7 @@ Windows タスクバー右下（通知領域）に、Codex / Claude Code / Antig
 - **エージェントごとに1つのトレイアイコン**（Codex / Claude / Antigravity）。
 - **一切使っていない枠（残り100%）は、アイコン・拡張インジケーター・メニューのどこにも出さない。** 使用中の枠が1つもないエージェントはアイコン自体を隠し、使い始めると自動で表示する（取得エラー時は気付けるよう表示する）。
 - **未インストールのエージェント**（CLI が見つからない、`~/.claude` が無い）はエラー扱いせず非表示にし、30分ごとに再確認する。
+- 「隠す」はどの OS でもトレイから消すこと。Windows は NIM_DELETE（アイコンごとのタスクバー設定を保つためオブジェクトは残す）、Linux は StatusNotifierItem を破棄して D-Bus から登録解除する（Passive 状態は KDE などで「非表示の項目」に残るため使わない）。
 - 全エージェントの初回取得が終わった時点で表示アイコンが0個なら、インストール済みの最初のエージェント（無ければ Codex）のアイコンを1つ残し、メニュー（更新・自動起動・終了）に到達できるようにする。
 - **アイコンはインジケーター（ゲージ）のみ。数字は描かない。**
   - 32×32 で描画（Windows が 16px 等へ縮小する）。
@@ -40,7 +41,7 @@ Windows タスクバー右下（通知領域）に、Codex / Claude Code / Antig
 - 子プロセス（codex / agy）はウィンドウを出さず（CREATE_NO_WINDOW）、20秒でタイムアウトしたら kill する。
 
 ## 5. 技術構成
-- **Rust**（stable-msvc）。主要クレート：`tray-icon`（トレイ＋メニュー）、`tao`（イベントループ）、`ureq`（HTTP）、`serde_json`、`chrono`。
+- **Rust**（stable-msvc）。主要クレート：`tray-icon`（トレイ＋メニュー。Linux は `ksni` バックエンド＝StatusNotifierItem を D-Bus で直接扱う）、`tao`（イベントループ）、`ureq`（HTTP）、`serde_json`、`chrono`。
 - 単一 exe。`windows_subsystem = "windows"` でコンソールを出さない。二重起動は名前付き Mutex で防止。
 - スタートアップ登録：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`。
 - 構成：

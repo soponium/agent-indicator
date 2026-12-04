@@ -2,8 +2,8 @@
 
 #[cfg(windows)]
 mod flyout;
-/// Linux trays (StatusNotifier/AppIndicator) report no hover or click, so there the expanded
-/// indicator is a GTK window opened from the menu ("詳細を表示").
+/// Linux trays (StatusNotifierItem) report no hover, so there the expanded indicator is a GTK
+/// window opened by a left click (trays that send Activate) or from the menu ("詳細を表示").
 #[cfg(not(windows))]
 #[path = "flyout_gtk.rs"]
 mod flyout;
@@ -125,15 +125,7 @@ fn main() {
                     if flyout::shown_agent() == Some(e.agent) {
                         if show { flyout::update(flyout_content(e)) } else { flyout::hide() }
                     }
-                    if let Some(tray) = &e.tray {
-                        if e.shown != show {
-                            let _ = tray.set_visible(show);
-                            e.shown = show;
-                        }
-                    } else if show && ensure_tray(e) {
-                        e.shown = true;
-                        created = true;
-                    }
+                    created |= set_shown(e, show);
                 }
                 #[cfg(not(windows))]
                 if std::env::var_os("AGENT_INDICATOR_OPEN_DETAILS").is_some()
@@ -142,7 +134,7 @@ fn main() {
                 {
                     flyout::show(flyout_content(e));
                 }
-                if created {
+                if created && cfg!(windows) {
                     // Explorer creates the per-icon settings shortly after the icon appears.
                     std::thread::spawn(|| {
                         std::thread::sleep(Duration::from_secs(3));
@@ -181,10 +173,11 @@ fn main() {
                     }
                     // Windows menus are rebuilt only on fetch (a rebuild could disturb an open
                     // menu); the flyout is always fresh there. Linux shows menu + tooltip only.
+                    // The menu goes first: see refresh_tray.
                     #[cfg(not(windows))]
                     if let Some(tray) = &e.tray {
-                        set_tooltip(tray, e);
                         fill_menu(e);
+                        set_tooltip(tray, e);
                     }
                 }
             }
@@ -316,6 +309,32 @@ fn visibility(entries: &[Entry]) -> Vec<bool> {
     v
 }
 
+/// Shows or hides the entry's icon. Returns true if the icon was created now.
+///
+/// Windows removes a hidden icon from the tray (NIM_DELETE) but keeps the object, so the
+/// user's per-icon taskbar setting survives. A StatusNotifierItem marked "Passive" stays
+/// listed (KDE shows it under hidden items), so on Linux the icon is dropped, which
+/// unregisters it, and built again when it is needed.
+fn set_shown(e: &mut Entry, show: bool) -> bool {
+    if cfg!(windows)
+        && let Some(tray) = &e.tray
+    {
+        if e.shown != show {
+            let _ = tray.set_visible(show);
+            e.shown = show;
+        }
+        return false;
+    }
+    if !show {
+        e.tray = None;
+        e.shown = false;
+        return false;
+    }
+    let created = ensure_tray(e);
+    e.shown = e.tray.is_some();
+    created
+}
+
 /// Creates the tray icon if it does not exist yet (creation can fail at logon while Explorer
 /// is still starting; every later update retries). Returns true if it was created now.
 fn ensure_tray(e: &mut Entry) -> bool {
@@ -337,35 +356,52 @@ fn ensure_tray(e: &mut Entry) -> bool {
     e.tray.is_some()
 }
 
+/// The menu is rebuilt first. On Linux every icon's menu watcher takes change notices from
+/// one shared channel, so another icon may consume this menu's; the set_icon that follows
+/// makes the tray re-read and publish this icon's menu regardless.
 fn refresh_tray(e: &Entry) {
     let Some(tray) = &e.tray else { return };
+    fill_menu(e);
     let _ = tray.set_icon(Some(make_icon(e)));
     set_tooltip(tray, e);
-    fill_menu(e);
 }
 
-/// Linux has no hover flyout, so trays that show tooltips (KDE, waybar) get a one-line summary.
-/// Windows sets none: it would cover the flyout.
+/// Linux has no hover flyout, so trays that show tooltips (KDE, waybar) get a summary: the
+/// title as its heading and one line per window. Windows sets none: it would cover the flyout.
 #[cfg(windows)]
 fn set_tooltip(_: &TrayIcon, _: &Entry) {}
 
 #[cfg(not(windows))]
 fn set_tooltip(tray: &TrayIcon, e: &Entry) {
-    let mut parts = vec![title(e)];
+    tray.set_title(Some(plain(&title(e))));
+    let _ = tray.set_tooltip(Some(tooltip(e)));
+}
+
+#[cfg(not(windows))]
+fn tooltip(e: &Entry) -> String {
+    let mut lines = Vec::new();
     if let Some(s) = &e.last {
-        parts.extend(s.windows.iter().map(|w| match w.resets_at {
+        lines.extend(s.windows.iter().map(|w| match w.resets_at {
             Some(t) if depleted(w) => format!("{} 使い切り {}", w.label, recovery(t)),
             Some(t) => format!("{} {}%（{}）", w.label, model::pct(w.remaining), fmt_countdown(t)),
             None => format!("{} {}%", w.label, model::pct(w.remaining)),
         }));
         if s.windows.is_empty() {
-            parts.push("使用中の枠なし".into());
+            lines.push("使用中の枠なし".into());
         }
     }
     if let Some(err) = &e.error {
-        parts.push(format!("⚠ {}", err.message()));
+        lines.push(format!("⚠ {}", err.message()));
     }
-    let _ = tray.set_tooltip(Some(parts.join(" / ")));
+    plain(&lines.join("\n"))
+}
+
+/// Trays may read tooltip text as markup (KDE as rich text) and error messages can contain
+/// anything, so markup characters become look-alikes; an escape would show up literally in
+/// trays that take plain text.
+#[cfg(not(windows))]
+fn plain(s: &str) -> String {
+    s.replace('&', "＆").replace('<', "‹").replace('>', "›")
 }
 
 /// Hover shows the expanded indicator, left click pins it, right click (menu) closes it.
@@ -616,6 +652,15 @@ mod tests {
         assert!(rows[0].detail.starts_with("使い切り・あと2h1"), "{}", rows[0].detail);
         assert!(rows[0].detail.contains("で回復（"));
         assert!(rows[1].detail.starts_with("リセット "));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn tooltip_has_one_line_per_window_and_no_markup() {
+        let w = model::Window { label: "5h".into(), kind: model::Kind::FiveHour, remaining: 72.6, resets_at: None };
+        let err = FetchError::Other("<b>x</b> & y".into());
+        let e = entry(Agent::Claude, Some(Snapshot::new(None, vec![w])), Some(err));
+        assert_eq!(tooltip(&e), "5h 72%\n⚠ エラー: ‹b›x‹/b› ＆ y");
     }
 
     #[test]

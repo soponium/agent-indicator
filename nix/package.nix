@@ -4,7 +4,6 @@
   pkg-config,
   dbus,
   gtk3,
-  libayatana-appindicator,
 }:
 
 rustPlatform.buildRustPackage {
@@ -23,16 +22,11 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ../Cargo.lock;
 
   nativeBuildInputs = [ pkg-config ];
+  # The tray speaks StatusNotifierItem over D-Bus itself (ksni), so no libappindicator.
   buildInputs = [
     dbus
     gtk3
-    libayatana-appindicator
   ];
-
-  # libappindicator-sys dlopen()s libayatana-appindicator3 at runtime.
-  postFixup = ''
-    patchelf --add-rpath ${lib.makeLibraryPath [ libayatana-appindicator ]} $out/bin/agent-indicator
-  '';
 
   meta = {
     description = "Tray indicator for the remaining rate limits of Codex, Claude Code and Antigravity";
