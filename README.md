@@ -19,10 +19,11 @@ Shows the remaining rate limits (5-hour / weekly windows) of **Codex**, **Claude
   （Claude＝オレンジ、Antigravity＝青、Codex＝白）。
 - **外側リング＝5時間枠、内側リング＝週間枠**の残り。12時から時計回りに残り%ぶん弧が伸びる。
   残り 50% 超＝緑 / 20–50%＝黄 / 20% 未満＝赤 / 取得エラー＝灰。
-- 一切使っていない枠（残り100%）は表示しない。使っている枠が無いエージェントはアイコンごと隠れる。
+- 一切使っていない枠（残り100%）は表示しない。使っている枠が無いエージェントはアイコンごと隠れる
+  （Linux でもトレイから登録解除するので、KDE の「非表示の項目」などにも残らない）。
 - **Windows**：アイコンにカーソルを合わせると拡張インジケーター（枠ごとのゲージ・残り%・リセット時刻と残り時間）を表示。
   左クリックで固定表示。
-- **Linux**：アイコンのメニューの「詳細を表示」で同じ内容の詳細ウィンドウを表示（ライト/ダークテーマに追従）。
+- **Linux**：アイコンの左クリック、またはメニューの「詳細を表示」で同じ内容の詳細ウィンドウを表示（ライト/ダークテーマに追従）。
 - 右クリックメニュー：枠ごとの詳細 / 今すぐ更新 / ログイン時に起動 / 終了。
 - 枠を使い切ると「使い切り・あと2h13mで回復（07:20）」のように回復までの時間を前面に表示（1分ごとに更新）。
 - 5分ごとに更新。リセット時刻の直後にも再取得。スリープ復帰・エラー時のバックオフに対応。
@@ -146,24 +147,27 @@ systemd ユーザーサービスとして、グラフィカルセッションの
 
 [Releases](https://github.com/soponium/agent-indicator/releases/latest) の
 `agent-indicator-<バージョン>-linux-x64.tar.gz`（x86_64、Ubuntu でビルド）も使えます。
-実行には GTK3 と libayatana-appindicator3 が必要です（例：`sudo apt install libgtk-3-0 libayatana-appindicator3-1`）。
+実行には GTK3 が必要です（例：`sudo apt install libgtk-3-0`）。
 
-ソースからビルドする場合は、GTK3 と libayatana-appindicator（または libappindicator3）の開発パッケージが必要です。
+ソースからビルドする場合は、GTK3 と D-Bus の開発パッケージが必要です。
 
 ```sh
 # Debian / Ubuntu
-sudo apt install build-essential pkg-config libgtk-3-dev libayatana-appindicator3-dev
+sudo apt install build-essential pkg-config libgtk-3-dev libdbus-1-dev
 cargo build --release
 ./target/release/agent-indicator
 ```
 
 ### Linux での注意
 
-- トレイは StatusNotifierItem / AppIndicator を使います。**GNOME では
+- トレイは StatusNotifierItem（D-Bus）を使います。**GNOME では
   [AppIndicator 拡張](https://extensions.gnome.org/extension/615/appindicator-support/) が必要**です
   （KDE Plasma・Xfce・waybar の tray などはそのままで表示されます）。
-- Linux のトレイはホバー・クリックのイベントを通知しないため、アイコンのメニューの「**詳細を表示**」から
-  詳細ウィンドウ（枠ごとのゲージ・残り%・リセットまでの時間）を開きます。Esc・×・ほかのウィンドウをクリックで閉じます。
+  i3bar・polybar など XEmbed にしか対応しないトレイでは、[snixembed](https://git.sr.ht/~steef/snixembed) などの
+  変換ツールを併用してください。
+- Linux のトレイはホバーを通知しないため、詳細ウィンドウ（枠ごとのゲージ・残り%・リセットまでの時間）は
+  アイコンの**左クリック**（KDE Plasma・waybar・GNOME の拡張など）か、メニューの「**詳細を表示**」で開きます。
+  もう一度クリック・Esc・×・ほかのウィンドウをクリックで閉じます。
   X11 ではマウスの位置に、Wayland ではコンポジタが決めた位置に開きます。
   要約はツールチップ（KDE Plasma・waybar など対応トレイのみ）にも表示されます。
 - 「ログイン時に開始」は `~/.config/autostart/agent-indicator.desktop` を作成します。

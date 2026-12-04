@@ -1,10 +1,13 @@
-//! Linux expanded indicator: a small GTK window opened from the tray menu ("詳細を表示").
-//! AppIndicator / StatusNotifier trays report no hover or click position, so unlike Windows it
+//! Linux expanded indicator: a small GTK window opened by a left click on the icon (trays that
+//! call Activate: KDE, waybar, GNOME's AppIndicator extension) or from the tray menu
+//! ("詳細を表示"). StatusNotifier trays report no hover or icon position, so unlike Windows it
 //! cannot follow the pointer over the icon; it opens at the mouse on X11 and wherever the
-//! compositor places it on Wayland. Closes on Esc, the × button or when it loses focus.
+//! compositor places it on Wayland. Closes on Esc, the × button, a second click or when it
+//! loses focus.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
+use std::time::{Duration, Instant};
 
 use gtk::glib::Propagation;
 use gtk::prelude::*;
@@ -43,6 +46,9 @@ struct Shown {
 
 thread_local! {
     static STATE: RefCell<Option<Shown>> = const { RefCell::new(None) };
+    /// When the window last closed by losing focus. Clicking the tray icon may take the focus
+    /// first, and that click must not reopen the window it has just closed.
+    static CLOSED_AT: Cell<Option<(Agent, Instant)>> = const { Cell::new(None) };
 }
 
 const CSS: &str = "
@@ -63,7 +69,18 @@ pub fn init() {
 }
 
 pub fn hover(_: Anchor, _: Content) {}
-pub fn click(_: Anchor, _: Content) {}
+
+/// Left click on a tray icon: toggle the window for that agent.
+pub fn click(_: Anchor, c: Content) {
+    let just_closed = CLOSED_AT
+        .take()
+        .is_some_and(|(a, t)| a == c.agent && t.elapsed() < Duration::from_millis(400));
+    if shown_agent() == Some(c.agent) {
+        hide();
+    } else if !just_closed {
+        show(c);
+    }
+}
 
 pub fn shown_agent() -> Option<Agent> {
     STATE.with(|s| s.borrow().as_ref().map(|x| x.agent))
@@ -133,8 +150,10 @@ pub fn show(c: Content) {
             Propagation::Proceed
         });
     }
+    let agent = c.agent;
     window.connect_focus_out_event(move |w, _| {
-        if had_focus.get() && opened.elapsed() > std::time::Duration::from_millis(500) {
+        if had_focus.get() && opened.elapsed() > Duration::from_millis(500) {
+            CLOSED_AT.set(Some((agent, Instant::now())));
             close_if_current(w);
         }
         Propagation::Proceed
