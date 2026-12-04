@@ -14,7 +14,8 @@ use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::model::Agent;
+use crate::config::Palette;
+use crate::model::{Agent, Credit};
 
 /// Screen rectangle of the tray icon, in physical pixels.
 pub type Anchor = RECT;
@@ -29,9 +30,11 @@ pub struct Content {
     pub agent: Agent,
     pub title: String,
     pub rows: Vec<Row>,
+    pub credits: Vec<Credit>,
     pub footer: String,
     pub warn: bool,
     pub stale: bool,
+    pub palette: Palette,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,6 +68,7 @@ const WIDTH: f64 = 300.0;
 const PAD: f64 = 14.0;
 const HEADER: f64 = 30.0;
 const ROW: f64 = 58.0;
+const CREDIT: f64 = 20.0;
 const FOOTER: f64 = 26.0;
 
 fn wide(s: &str) -> Vec<u16> {
@@ -236,7 +240,7 @@ fn show(anchor: RECT, content: Content, mode: Mode) {
 }
 
 fn size(c: &Content, scale: f64) -> (i32, i32) {
-    let h = PAD * 2.0 + HEADER + ROW * c.rows.len() as f64 + FOOTER;
+    let h = PAD * 2.0 + HEADER + ROW * c.rows.len() as f64 + CREDIT * c.credits.len() as f64 + FOOTER;
     ((WIDTH * scale).round() as i32, (h * scale).round() as i32)
 }
 
@@ -321,18 +325,6 @@ fn theme() -> Theme {
         Theme { bg: [249, 249, 249], text: [26, 26, 26], sub: [96, 96, 96], track: [222, 222, 222], warn: [196, 43, 28] }
     } else {
         Theme { bg: [36, 36, 36], text: [240, 240, 240], sub: [168, 168, 168], track: [72, 72, 72], warn: [255, 153, 102] }
-    }
-}
-
-fn gauge_color(pct: f64, stale: bool) -> [u8; 3] {
-    if stale {
-        [150, 150, 150]
-    } else if pct > 50.0 {
-        [52, 199, 89]
-    } else if pct >= 20.0 {
-        [255, 204, 0]
-    } else {
-        [255, 59, 48]
     }
 }
 
@@ -459,13 +451,14 @@ unsafe fn paint(target: HDC, w: i32, h: i32, c: &Content, s: f64) {
             let px = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
             let mut cv = Canvas { px, w, h };
             cv.fill(th.bg);
-            let [ar, ag, ab] = c.agent.color();
-            cv.ring((PAD + 7.0) * s, (PAD + HEADER / 2.0) * s, 6.0 * s, 0.0, 1.0, [ar, ag, ab], th.track);
+            let dot = c.palette.agent(c.agent);
+            let track = c.palette.track.map_or(th.track, |[tr, tg, tb, _]| [tr, tg, tb]);
+            cv.ring((PAD + 7.0) * s, (PAD + HEADER / 2.0) * s, 6.0 * s, 0.0, 1.0, dot, track);
             for (i, row) in c.rows.iter().enumerate() {
                 let cy = (PAD + HEADER + ROW * i as f64 + ROW / 2.0) * s;
                 let cx = (PAD + 22.0) * s;
-                let col = gauge_color(row.remaining, c.stale);
-                cv.ring(cx, cy, 22.0 * s, 17.0 * s, row.remaining / 100.0, col, th.track);
+                let [gr, gg, gb, _] = c.palette.gauge(row.remaining, c.stale);
+                cv.ring(cx, cy, 22.0 * s, 17.0 * s, row.remaining / 100.0, [gr, gg, gb], track);
             }
         }
         GdiFlush();
@@ -488,7 +481,12 @@ unsafe fn paint(target: HDC, w: i32, h: i32, c: &Content, s: f64) {
             text(mem, &format!("{}  残り {pct}%", row.label), f_label, th.text, r(PAD + 56.0, y + 9.0, inner_w - 56.0, 20.0, s), DT_LEFT | DT_VCENTER);
             text(mem, &row.detail, f_small, th.sub, r(PAD + 56.0, y + 30.0, inner_w - 56.0, 18.0, s), DT_LEFT | DT_VCENTER);
         }
-        let fy = PAD + HEADER + ROW * c.rows.len() as f64;
+        let cy = PAD + HEADER + ROW * c.rows.len() as f64;
+        for (i, credit) in c.credits.iter().enumerate() {
+            let y = cy + CREDIT * i as f64;
+            text(mem, &format!("{}　{}", credit.label, credit.value), f_small, th.sub, r(PAD, y, inner_w, CREDIT, s), DT_LEFT | DT_VCENTER);
+        }
+        let fy = cy + CREDIT * c.credits.len() as f64;
         let fcol = if c.warn { th.warn } else { th.sub };
         text(mem, &c.footer, f_small, fcol, r(PAD, fy, inner_w, FOOTER, s), DT_LEFT | DT_VCENTER);
 

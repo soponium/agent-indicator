@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod config;
 #[cfg(windows)]
 mod flyout;
 /// Linux trays (StatusNotifierItem) report no hover, so there the expanded indicator is a GTK
@@ -12,13 +13,15 @@ mod model;
 mod providers;
 mod startup;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 use chrono::{DateTime, Local, Utc};
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use flyout::Anchor;
 
@@ -55,6 +58,7 @@ struct Entry {
     /// Whether the tray icon is currently visible (avoids redundant Shell_NotifyIcon calls).
     shown: bool,
     refresh: Sender<()>,
+    paused: Arc<AtomicBool>,
 }
 
 fn main() {
@@ -93,13 +97,16 @@ fn main() {
         });
     }
 
+    let mut cfg = load_config();
     let mut entries: Vec<Entry> = Agent::ALL
         .iter()
         .map(|&agent| {
             let (tx, rx) = mpsc::channel();
+            let paused = Arc::new(AtomicBool::new(cfg.config.show(agent) == config::Show::Hidden));
             let p = proxy.clone();
-            std::thread::spawn(move || worker(agent, p, rx));
-            Entry { agent, tray: None, menu: Menu::new(), last: None, error: None, shown: false, refresh: tx }
+            let w_paused = Arc::clone(&paused);
+            std::thread::spawn(move || worker(agent, p, rx, w_paused));
+            Entry { agent, tray: None, menu: Menu::new(), last: None, error: None, shown: false, refresh: tx, paused }
         })
         .collect();
 
@@ -107,7 +114,11 @@ fn main() {
         *control_flow = ControlFlow::Wait;
         match event {
             // Icons are created on the first result, so agents with no used window never flash up.
-            Event::NewEvents(StartCause::Init) => flyout::init(),
+            // If every agent starts hidden, apply_visibility creates the fallback icon right away.
+            Event::NewEvents(StartCause::Init) => {
+                flyout::init();
+                apply_visibility(&mut entries, &cfg);
+            }
             Event::UserEvent(UserEvent::Update(agent, result)) => {
                 if let Some(e) = entries.iter_mut().find(|e| e.agent == agent) {
                     match result {
@@ -117,29 +128,15 @@ fn main() {
                         }
                         Err(err) => e.error = Some(err),
                     }
-                    refresh_tray(e);
+                    refresh_tray(e, &cfg);
                 }
-                let mut created = false;
-                let vis = visibility(&entries);
-                for (e, show) in entries.iter_mut().zip(vis) {
-                    if flyout::shown_agent() == Some(e.agent) {
-                        if show { flyout::update(flyout_content(e)) } else { flyout::hide() }
-                    }
-                    created |= set_shown(e, show);
-                }
+                apply_visibility(&mut entries, &cfg);
                 #[cfg(not(windows))]
                 if std::env::var_os("AGENT_INDICATOR_OPEN_DETAILS").is_some()
                     && flyout::shown_agent().is_none()
                     && let Some(e) = entries.iter().find(|e| e.last.as_ref().is_some_and(|s| !s.windows.is_empty()))
                 {
-                    flyout::show(flyout_content(e));
-                }
-                if created && cfg!(windows) {
-                    // Explorer creates the per-icon settings shortly after the icon appears.
-                    std::thread::spawn(|| {
-                        std::thread::sleep(Duration::from_secs(3));
-                        startup::promote_tray_icons();
-                    });
+                    flyout::show(flyout_content(e, &cfg.config));
                 }
             }
             Event::UserEvent(UserEvent::Menu(id)) => match id.as_str() {
@@ -153,30 +150,49 @@ fn main() {
                 #[cfg(not(windows))]
                 id if id.starts_with("details:") => {
                     if let Some(e) = entries.iter().find(|e| id == format!("details:{}", e.agent.key())) {
-                        flyout::show(flyout_content(e));
+                        flyout::show(flyout_content(e, &cfg.config));
                     }
                 }
-                "refresh" => entries.iter().for_each(|e| {
-                    let _ = e.refresh.send(());
-                }),
+                "refresh" => {
+                    reload_if_changed(&mut cfg, &mut entries);
+                    entries.iter().for_each(|e| {
+                        if !e.paused.load(Ordering::Acquire) {
+                            let _ = e.refresh.send(());
+                        }
+                    });
+                }
+                "style:rings" | "style:split" => {
+                    let style = if id == "style:split" { config::Style::Split } else { config::Style::Rings };
+                    finish_config_write(config::set_style(style), &mut cfg, &mut entries);
+                }
+                id if id.starts_with("show:") => {
+                    if let Some((agent, show)) = parse_show_menu_id(id) {
+                        finish_config_write(config::set_agent(agent, show), &mut cfg, &mut entries);
+                    }
+                }
+                "open_config" => config::open_in_editor(),
                 "startup" => {
                     startup::set_enabled(!startup::is_enabled());
-                    entries.iter().for_each(refresh_tray);
+                    entries.iter().for_each(|e| refresh_tray(e, &cfg));
                 }
                 _ => {}
             },
-            Event::UserEvent(UserEvent::Tray(ev)) => on_tray_event(&entries, ev),
+            Event::UserEvent(UserEvent::Tray(ev)) => on_tray_event(&entries, ev, &cfg.config),
             Event::UserEvent(UserEvent::Tick) => {
+                // A reload has just redrawn every icon, menu and the flyout.
+                if reload_if_changed(&mut cfg, &mut entries) {
+                    return;
+                }
                 for e in &entries {
                     if flyout::shown_agent() == Some(e.agent) {
-                        flyout::update(flyout_content(e));
+                        flyout::update(flyout_content(e, &cfg.config));
                     }
                     // Windows menus are rebuilt only on fetch (a rebuild could disturb an open
                     // menu); the flyout is always fresh there. Linux shows menu + tooltip only.
                     // The menu goes first: see refresh_tray.
                     #[cfg(not(windows))]
                     if let Some(tray) = &e.tray {
-                        fill_menu(e);
+                        fill_menu(e, &cfg);
                         set_tooltip(tray, e);
                     }
                 }
@@ -186,10 +202,82 @@ fn main() {
     });
 }
 
+fn load_config() -> config::Loaded {
+    let loaded = config::load();
+    if loaded.broken {
+        eprintln!("agent-indicator: config.toml has syntax errors; using defaults");
+    }
+    loaded
+}
+
+fn finish_config_write(res: Result<(), String>, cfg: &mut config::Loaded, entries: &mut [Entry]) {
+    match res {
+        Ok(()) => {
+            *cfg = load_config();
+            apply_config(cfg, entries);
+        }
+        Err(err) => {
+            eprintln!("agent-indicator: failed to write config.toml: {err}");
+            let msg = format!("設定ファイルに書き込めません: {err}");
+            if !cfg.problems.contains(&msg) {
+                cfg.problems.push(msg);
+            }
+            entries.iter().for_each(|e| refresh_tray(e, cfg));
+        }
+    }
+}
+
+fn parse_show_menu_id(id: &str) -> Option<(Agent, config::Show)> {
+    let rest = id.strip_prefix("show:")?;
+    let (key, mode) = rest.split_once(':')?;
+    let agent = Agent::ALL.into_iter().find(|a| a.key() == key)?;
+    let show = match mode {
+        "auto" => config::Show::Auto,
+        "always" => config::Show::Always,
+        "hidden" => config::Show::Hidden,
+        _ => return None,
+    };
+    Some((agent, show))
+}
+
+/// Reloads config.toml if its bytes changed, updating worker pause state, visibility and icons.
+fn reload_if_changed(cfg: &mut config::Loaded, entries: &mut [Entry]) -> bool {
+    if !cfg.changed() {
+        return false;
+    }
+    *cfg = load_config();
+    apply_config(cfg, entries);
+    true
+}
+
+fn sync_paused(entries: &[Entry], cfg: &config::Config) {
+    for e in entries {
+        let hidden = cfg.show(e.agent) == config::Show::Hidden;
+        let was_paused = e.paused.swap(hidden, Ordering::AcqRel);
+        if was_paused && !hidden {
+            let _ = e.refresh.send(());
+        }
+    }
+}
+
+fn apply_config(cfg: &config::Loaded, entries: &mut [Entry]) {
+    sync_paused(entries, &cfg.config);
+    apply_visibility(entries, cfg);
+    for e in entries.iter() {
+        refresh_tray(e, cfg);
+    }
+}
+
 /// Polls one agent forever, posting results to the UI thread.
-fn worker(agent: Agent, proxy: EventLoopProxy<UserEvent>, refresh: Receiver<()>) {
+fn worker(agent: Agent, proxy: EventLoopProxy<UserEvent>, refresh: Receiver<()>, paused: Arc<AtomicBool>) {
     let mut failures: u32 = 0;
     loop {
+        while paused.load(Ordering::Acquire) {
+            if refresh.recv().is_err() {
+                return;
+            }
+            while refresh.try_recv().is_ok() {}
+        }
         let result = providers::fetch(agent);
         let delay = match &result {
             Ok(s) => {
@@ -288,25 +376,69 @@ fn not_installed(e: &Entry) -> bool {
     matches!(e.error, Some(FetchError::NotInstalled))
 }
 
-/// Hidden when every window is unused or the agent is not installed; other errors stay
-/// visible so problems are noticed.
-fn should_show(e: &Entry) -> bool {
-    if not_installed(e) {
-        return false;
-    }
-    e.error.is_some() || e.last.as_ref().is_some_and(|s| !s.windows.is_empty())
+fn reported(e: &Entry) -> bool {
+    e.last.is_some() || e.error.is_some()
 }
 
-/// Per-entry visibility. Once every agent has reported, at least one icon always stays
-/// (preferring an installed agent) so the menu — refresh, autostart, quit — is reachable.
-fn visibility(entries: &[Entry]) -> Vec<bool> {
-    let mut v: Vec<bool> = entries.iter().map(should_show).collect();
-    let all_reported = entries.iter().all(|e| e.last.is_some() || e.error.is_some());
-    if all_reported && !v.contains(&true)
-        && let Some(i) = entries.iter().position(|e| !not_installed(e)).or((!v.is_empty()).then_some(0)) {
-            v[i] = true;
+/// True when an entry configured as Hidden is shown anyway as the all-hidden fallback icon.
+fn hidden_fallback(e: &Entry, cfg: &config::Config) -> bool {
+    e.shown && cfg.show(e.agent) == config::Show::Hidden
+}
+
+/// Per-entry visibility before the "keep at least one icon" fallback.
+fn should_show(e: &Entry, cfg: &config::Config) -> bool {
+    match cfg.show(e.agent) {
+        config::Show::Hidden => false,
+        config::Show::Always => reported(e),
+        config::Show::Auto => {
+            !not_installed(e) && (e.error.is_some() || e.last.as_ref().is_some_and(|s| !s.windows.is_empty()))
         }
+    }
+}
+
+/// Per-entry visibility. Once every non-hidden agent has reported, at least one icon always
+/// stays (preferring an installed non-hidden agent, then any non-hidden agent, then the first
+/// entry when all are hidden) so the menu — refresh, settings, autostart, quit — is reachable.
+fn visibility(entries: &[Entry], cfg: &config::Config) -> Vec<bool> {
+    let is_active = |e: &Entry| cfg.show(e.agent) != config::Show::Hidden;
+    let mut v: Vec<bool> = entries.iter().map(|e| should_show(e, cfg)).collect();
+    let all_reported = entries.iter().filter(|e| is_active(e)).all(reported);
+    if all_reported
+        && !v.contains(&true)
+        && let Some(i) = entries
+            .iter()
+            .position(|e| is_active(e) && !not_installed(e))
+            .or_else(|| entries.iter().position(is_active))
+            .or((!v.is_empty()).then_some(0))
+    {
+        v[i] = true;
+    }
     v
+}
+
+/// Applies `visibility` to every tray icon and updates or hides the open flyout.
+/// Returns true if any tray icon was newly created.
+fn apply_visibility(entries: &mut [Entry], cfg: &config::Loaded) -> bool {
+    let mut created = false;
+    let vis = visibility(entries, &cfg.config);
+    for (e, show) in entries.iter_mut().zip(vis) {
+        created |= set_shown(e, show, cfg);
+        if flyout::shown_agent() == Some(e.agent) {
+            if show {
+                flyout::update(flyout_content(e, &cfg.config));
+            } else {
+                flyout::hide();
+            }
+        }
+    }
+    if created && cfg!(windows) {
+        // Explorer creates the per-icon settings shortly after the icon appears.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(3));
+            startup::promote_tray_icons();
+        });
+    }
+    created
 }
 
 /// Shows or hides the entry's icon. Returns true if the icon was created now.
@@ -315,13 +447,17 @@ fn visibility(entries: &[Entry]) -> Vec<bool> {
 /// user's per-icon taskbar setting survives. A StatusNotifierItem marked "Passive" stays
 /// listed (KDE shows it under hidden items), so on Linux the icon is dropped, which
 /// unregisters it, and built again when it is needed.
-fn set_shown(e: &mut Entry, show: bool) -> bool {
-    if cfg!(windows)
-        && let Some(tray) = &e.tray
-    {
+fn set_shown(e: &mut Entry, show: bool, cfg: &config::Loaded) -> bool {
+    if cfg!(windows) && e.tray.is_some() {
         if e.shown != show {
-            let _ = tray.set_visible(show);
             e.shown = show;
+            if show {
+                // Refresh before revealing so an old icon never flashes on screen.
+                refresh_tray(e, cfg);
+            }
+            if let Some(tray) = &e.tray {
+                let _ = tray.set_visible(show);
+            }
         }
         return false;
     }
@@ -330,21 +466,23 @@ fn set_shown(e: &mut Entry, show: bool) -> bool {
         e.shown = false;
         return false;
     }
-    let created = ensure_tray(e);
+    // Set shown before ensure_tray so fill_menu sees the fallback state on initial creation.
+    e.shown = true;
+    let created = ensure_tray(e, cfg);
     e.shown = e.tray.is_some();
     created
 }
 
 /// Creates the tray icon if it does not exist yet (creation can fail at logon while Explorer
 /// is still starting; every later update retries). Returns true if it was created now.
-fn ensure_tray(e: &mut Entry) -> bool {
+fn ensure_tray(e: &mut Entry, cfg: &config::Loaded) -> bool {
     if e.tray.is_some() {
         return false;
     }
-    fill_menu(e);
+    fill_menu(e, cfg);
     e.tray = TrayIconBuilder::new()
         .with_id(e.agent.key())
-        .with_icon(make_icon(e))
+        .with_icon(make_icon(e, &cfg.config))
         .with_menu_on_left_click(false)
         .with_menu(Box::new(e.menu.clone()))
         .build()
@@ -359,10 +497,10 @@ fn ensure_tray(e: &mut Entry) -> bool {
 /// The menu is rebuilt first. On Linux every icon's menu watcher takes change notices from
 /// one shared channel, so another icon may consume this menu's; the set_icon that follows
 /// makes the tray re-read and publish this icon's menu regardless.
-fn refresh_tray(e: &Entry) {
+fn refresh_tray(e: &Entry, cfg: &config::Loaded) {
     let Some(tray) = &e.tray else { return };
-    fill_menu(e);
-    let _ = tray.set_icon(Some(make_icon(e)));
+    fill_menu(e, cfg);
+    let _ = tray.set_icon(Some(make_icon(e, &cfg.config)));
     set_tooltip(tray, e);
 }
 
@@ -389,6 +527,7 @@ fn tooltip(e: &Entry) -> String {
         if s.windows.is_empty() {
             lines.push("使用中の枠なし".into());
         }
+        lines.extend(s.credits.iter().map(|c| format!("{} {}", c.label, c.value)));
     }
     if let Some(err) = &e.error {
         lines.push(format!("⚠ {}", err.message()));
@@ -405,19 +544,20 @@ fn plain(s: &str) -> String {
 }
 
 /// Hover shows the expanded indicator, left click pins it, right click (menu) closes it.
-fn on_tray_event(entries: &[Entry], ev: TrayIconEvent) {
+fn on_tray_event(entries: &[Entry], ev: TrayIconEvent, cfg: &config::Config) {
     let find = |id: &tray_icon::TrayIconId| entries.iter().find(|e| e.agent.key() == id.0);
     match ev {
         TrayIconEvent::Enter { id, rect, .. } | TrayIconEvent::Move { id, rect, .. } => {
             if let Some(e) = find(&id)
-                && flyout::shown_agent() != Some(e.agent) {
-                    flyout::hover(to_rect(rect), flyout_content(e));
-                }
+                && flyout::shown_agent() != Some(e.agent)
+            {
+                flyout::hover(to_rect(rect), flyout_content(e, cfg));
+            }
         }
         TrayIconEvent::Click { id, rect, button, button_state: MouseButtonState::Up, .. } => match button {
             MouseButton::Left => {
                 if let Some(e) = find(&id) {
-                    flyout::click(to_rect(rect), flyout_content(e));
+                    flyout::click(to_rect(rect), flyout_content(e, cfg));
                 }
             }
             _ => flyout::hide(),
@@ -452,7 +592,7 @@ fn recovery(t: DateTime<Utc>) -> String {
     format!("{}で回復（{}）", fmt_countdown(t), fmt_reset(t))
 }
 
-fn flyout_content(e: &Entry) -> flyout::Content {
+fn flyout_content(e: &Entry, cfg: &config::Config) -> flyout::Content {
     let rows: Vec<flyout::Row> = e
         .last
         .iter()
@@ -467,27 +607,35 @@ fn flyout_content(e: &Entry) -> flyout::Content {
             },
         })
         .collect();
+    let credits = e.last.as_ref().map_or_else(Vec::new, |s| s.credits.clone());
     let updated = e.last.as_ref().map(|s| s.fetched_at.format("%H:%M").to_string());
-    let footer = match (&e.error, &updated) {
-        (Some(err), Some(t)) => format!("⚠ {}（前回 {t}）", err.message()),
-        (Some(err), None) => format!("⚠ {}", err.message()),
-        (None, Some(t)) if rows.is_empty() => format!("使用中の枠はありません　・更新 {t}"),
-        (None, Some(t)) if cfg!(windows) => format!("更新 {t}　・右クリックでメニュー"),
-        (None, Some(t)) => format!("更新 {t}"),
-        (None, None) => "取得中…".into(),
+    let fallback = hidden_fallback(e, cfg);
+    let footer = if fallback {
+        "すべてのエージェントが非表示の設定です".into()
+    } else {
+        match (&e.error, &updated) {
+            (Some(err), Some(t)) => format!("⚠ {}（前回 {t}）", err.message()),
+            (Some(err), None) => format!("⚠ {}", err.message()),
+            (None, Some(t)) if rows.is_empty() => format!("使用中の枠はありません　・更新 {t}"),
+            (None, Some(t)) if cfg!(windows) => format!("更新 {t}　・右クリックでメニュー"),
+            (None, Some(t)) => format!("更新 {t}"),
+            (None, None) => "取得中…".into(),
+        }
     };
     flyout::Content {
         agent: e.agent,
         title: title(e),
         rows,
+        credits,
         footer,
-        warn: e.error.is_some(),
+        warn: !fallback && e.error.is_some(),
         stale: e.error.is_some(),
+        palette: cfg.palette,
     }
 }
 
-fn make_icon(e: &Entry) -> Icon {
-    let rgba = icon::render(e.agent, e.last.as_ref(), e.error.is_some());
+fn make_icon(e: &Entry, cfg: &config::Config) -> Icon {
+    let rgba = icon::render(e.agent, e.last.as_ref(), e.error.is_some(), &cfg.palette, cfg.style);
     Icon::from_rgba(rgba, icon::SIZE, icon::SIZE).expect("valid icon buffer")
 }
 
@@ -519,11 +667,17 @@ fn fmt_countdown(t: DateTime<Utc>) -> String {
     }
 }
 
-fn fill_menu(e: &Entry) {
+fn fill_menu(e: &Entry, cfg: &config::Loaded) {
     let menu = &e.menu;
     while menu.remove_at(0).is_some() {}
     let info = |text: String| MenuItem::new(text, false, None);
     let _ = menu.append(&info(title(e)));
+    if hidden_fallback(e, &cfg.config) {
+        let _ = menu.append(&info("すべてのエージェントが非表示の設定です".into()));
+    }
+    for p in cfg.problems.iter().take(3) {
+        let _ = menu.append(&info(format!("⚠ {p}")));
+    }
     #[cfg(not(windows))]
     {
         let id = format!("details:{}", e.agent.key());
@@ -548,10 +702,51 @@ fn fill_menu(e: &Entry) {
         if s.windows.is_empty() {
             let _ = menu.append(&info("使用中の枠はありません".into()));
         }
+        for c in &s.credits {
+            let _ = menu.append(&info(format!("{}: {}", c.label, c.value)));
+        }
         let _ = menu.append(&info(format!("更新: {}", s.fetched_at.format("%H:%M"))));
     }
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&MenuItem::with_id("refresh", "今すぐ更新", true, None));
+    let editable = !cfg.broken && !cfg.read_only;
+    let style_menu = Submenu::new("表示スタイル", editable);
+    let _ = style_menu.append(&CheckMenuItem::with_id(
+        "style:rings",
+        "二重リング",
+        editable,
+        cfg.config.style == config::Style::Rings,
+        None,
+    ));
+    let _ = style_menu.append(&CheckMenuItem::with_id(
+        "style:split",
+        "上下半円",
+        editable,
+        cfg.config.style == config::Style::Split,
+        None,
+    ));
+    let _ = menu.append(&style_menu);
+    let agents_menu = Submenu::new("表示するエージェント", editable);
+    for agent in Agent::ALL {
+        let sub = Submenu::new(agent.name(), editable);
+        let current = cfg.config.show(agent);
+        for (mode, label, show) in [
+            ("auto", "自動（使用中のみ）", config::Show::Auto),
+            ("always", "常に表示", config::Show::Always),
+            ("hidden", "表示しない", config::Show::Hidden),
+        ] {
+            let id = format!("show:{}:{mode}", agent.key());
+            let _ = sub.append(&CheckMenuItem::with_id(id, label, editable, current == show, None));
+        }
+        let _ = agents_menu.append(&sub);
+    }
+    let _ = menu.append(&agents_menu);
+    if cfg.broken {
+        let _ = menu.append(&info("（設定ファイルを修正するまで変更できません）".into()));
+    } else if cfg.read_only {
+        let _ = menu.append(&info("（home-manager で管理中）".into()));
+    }
+    let _ = menu.append(&MenuItem::with_id("open_config", "設定ファイルを開く", true, None));
     if startup::managed_by_systemd() {
         let _ = menu.append(&info("自動起動: systemd で管理中".into()));
     } else {
@@ -611,16 +806,25 @@ fn print_once() {
         use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
         AttachConsole(ATTACH_PARENT_PROCESS);
     }
+    let cfg = load_config();
     for agent in Agent::ALL {
+        let show = match cfg.config.show(agent) {
+            config::Show::Auto => "自動",
+            config::Show::Always => "常に表示",
+            config::Show::Hidden => "表示しない",
+        };
         match providers::fetch(agent) {
             Ok(s) => {
-                println!("{} plan={:?}", agent.name(), s.plan);
+                println!("{} [表示: {show}] plan={:?}", agent.name(), s.plan);
                 for w in &s.windows {
                     let reset = w.resets_at.map(fmt_reset).unwrap_or_else(|| "-".into());
                     println!("  {:<14} {:?}  残り {:>5.1}%  reset {reset}", w.label, w.kind, w.remaining);
                 }
+                for c in &s.credits {
+                    println!("  {}: {}", c.label, c.value);
+                }
             }
-            Err(e) => println!("{}: {}", agent.name(), e.message()),
+            Err(e) => println!("{} [表示: {show}]: {}", agent.name(), e.message()),
         }
     }
 }
@@ -631,11 +835,36 @@ mod tests {
 
     fn entry(agent: Agent, last: Option<Snapshot>, error: Option<FetchError>) -> Entry {
         let (tx, _rx) = mpsc::channel();
-        Entry { agent, tray: None, menu: Menu::new(), last, error, shown: false, refresh: tx }
+        Entry {
+            agent,
+            tray: None,
+            menu: Menu::new(),
+            last,
+            error,
+            shown: false,
+            refresh: tx,
+            paused: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     fn unused() -> Option<Snapshot> {
         Some(Snapshot::new(None, vec![]))
+    }
+
+    fn used() -> Option<Snapshot> {
+        Some(Snapshot::new(
+            None,
+            vec![model::Window {
+                label: "5h".into(),
+                kind: model::Kind::FiveHour,
+                remaining: 50.0,
+                resets_at: None,
+            }],
+        ))
+    }
+
+    fn cfg_agents(agents: [config::Show; 3]) -> config::Config {
+        config::Config { agents, ..config::Config::default() }
     }
 
     #[test]
@@ -648,7 +877,7 @@ mod tests {
             resets_at: Some(reset),
         };
         let e = entry(Agent::Claude, Some(Snapshot::new(None, vec![w(0.0), w(40.0)])), None);
-        let rows = flyout_content(&e).rows;
+        let rows = flyout_content(&e, &config::Config::default()).rows;
         assert!(rows[0].detail.starts_with("使い切り・あと2h1"), "{}", rows[0].detail);
         assert!(rows[0].detail.contains("で回復（"));
         assert!(rows[1].detail.starts_with("リセット "));
@@ -663,6 +892,27 @@ mod tests {
         assert_eq!(tooltip(&e), "5h 72%\n⚠ エラー: ‹b›x‹/b› ＆ y");
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn tooltip_includes_credits() {
+        let w = model::Window { label: "5h".into(), kind: model::Kind::FiveHour, remaining: 72.6, resets_at: None };
+        let mut s = Snapshot::new(None, vec![w]);
+        s.credits.push(model::Credit { label: "クレジット".into(), value: "10 & <5>".into() });
+        let e = entry(Agent::Codex, Some(s), None);
+        assert_eq!(tooltip(&e), "5h 72%\nクレジット 10 ＆ ‹5›");
+    }
+
+    #[test]
+    fn flyout_content_includes_credits() {
+        let mut s = Snapshot::new(None, vec![]);
+        s.credits.push(model::Credit { label: "クレジット".into(), value: "無制限".into() });
+        let e = entry(Agent::Codex, Some(s), None);
+        assert_eq!(
+            flyout_content(&e, &config::Config::default()).credits,
+            vec![model::Credit { label: "クレジット".into(), value: "無制限".into() }]
+        );
+    }
+
     #[test]
     fn codex_only_keeps_one_icon() {
         let es = [
@@ -670,7 +920,7 @@ mod tests {
             entry(Agent::Claude, None, Some(FetchError::NotInstalled)),
             entry(Agent::Antigravity, None, Some(FetchError::NotInstalled)),
         ];
-        assert_eq!(visibility(&es), [true, false, false]);
+        assert_eq!(visibility(&es, &config::Config::default()), [true, false, false]);
     }
 
     #[test]
@@ -680,7 +930,7 @@ mod tests {
             entry(Agent::Claude, None, Some(FetchError::NotInstalled)),
             entry(Agent::Antigravity, unused(), None),
         ];
-        assert_eq!(visibility(&es), [true, false, false]);
+        assert_eq!(visibility(&es, &config::Config::default()), [true, false, false]);
     }
 
     #[test]
@@ -690,7 +940,7 @@ mod tests {
             entry(Agent::Claude, None, None),
             entry(Agent::Antigravity, None, Some(FetchError::NotInstalled)),
         ];
-        assert_eq!(visibility(&es), [false, false, false]);
+        assert_eq!(visibility(&es, &config::Config::default()), [false, false, false]);
     }
 
     #[test]
@@ -700,6 +950,70 @@ mod tests {
             entry(Agent::Claude, None, Some(FetchError::NotInstalled)),
             entry(Agent::Antigravity, None, Some(FetchError::NotInstalled)),
         ];
-        assert_eq!(visibility(&es), [true, false, false]);
+        assert_eq!(visibility(&es, &config::Config::default()), [true, false, false]);
+    }
+
+    #[test]
+    fn hidden_mixed_with_auto() {
+        let cfg = cfg_agents([config::Show::Hidden, config::Show::Auto, config::Show::Auto]);
+        let es = [
+            entry(Agent::Codex, None, None),
+            entry(Agent::Claude, used(), None),
+            entry(Agent::Antigravity, None, Some(FetchError::NotInstalled)),
+        ];
+        assert_eq!(visibility(&es, &cfg), [false, true, false]);
+    }
+
+    #[test]
+    fn fallback_ignores_unreported_hidden() {
+        let cfg = cfg_agents([config::Show::Hidden, config::Show::Auto, config::Show::Auto]);
+        let es = [
+            entry(Agent::Codex, None, None),
+            entry(Agent::Claude, unused(), None),
+            entry(Agent::Antigravity, None, Some(FetchError::NotInstalled)),
+        ];
+        assert_eq!(visibility(&es, &cfg), [false, true, false]);
+    }
+
+    #[test]
+    fn all_hidden_falls_back_to_first() {
+        let cfg = cfg_agents([config::Show::Hidden; 3]);
+        let es = [
+            entry(Agent::Codex, None, None),
+            entry(Agent::Claude, None, None),
+            entry(Agent::Antigravity, None, None),
+        ];
+        assert_eq!(visibility(&es, &cfg), [true, false, false]);
+    }
+
+    #[test]
+    fn always_shows_once_reported() {
+        let cfg = cfg_agents([config::Show::Always; 3]);
+        let es = [
+            entry(Agent::Codex, unused(), None),
+            entry(Agent::Claude, None, Some(FetchError::NotInstalled)),
+            entry(Agent::Antigravity, None, None),
+        ];
+        assert_eq!(visibility(&es, &cfg), [true, true, false]);
+    }
+
+    #[test]
+    fn hidden_fallback_flyout_footer() {
+        let cfg = cfg_agents([config::Show::Hidden; 3]);
+        let mut e = entry(Agent::Codex, None, None);
+        e.shown = true;
+        let content = flyout_content(&e, &cfg);
+        assert_eq!(content.footer, "すべてのエージェントが非表示の設定です");
+        assert!(!content.warn);
+    }
+
+    #[test]
+    fn parse_show_menu_ids() {
+        assert_eq!(parse_show_menu_id("show:codex:auto"), Some((Agent::Codex, config::Show::Auto)));
+        assert_eq!(parse_show_menu_id("show:claude:always"), Some((Agent::Claude, config::Show::Always)));
+        assert_eq!(parse_show_menu_id("show:antigravity:hidden"), Some((Agent::Antigravity, config::Show::Hidden)));
+        assert_eq!(parse_show_menu_id("show:unknown:auto"), None);
+        assert_eq!(parse_show_menu_id("show:codex:never"), None);
+        assert_eq!(parse_show_menu_id("style:rings"), None);
     }
 }

@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use gtk::glib::Propagation;
 use gtk::prelude::*;
 
-use crate::model::{Agent, pct};
+use crate::config::Palette;
+use crate::model::{Agent, Credit, pct};
 
 /// Unused on Linux (no icon geometry is reported); kept so main.rs is platform-neutral.
 #[allow(dead_code)]
@@ -33,9 +34,11 @@ pub struct Content {
     pub agent: Agent,
     pub title: String,
     pub rows: Vec<Row>,
+    pub credits: Vec<Credit>,
     pub footer: String,
     pub warn: bool,
     pub stale: bool,
+    pub palette: Palette,
 }
 
 struct Shown {
@@ -193,24 +196,16 @@ fn rgb([r, g, b]: [u8; 3]) -> (f64, f64, f64) {
     (r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0)
 }
 
-fn gauge_color(remaining: f64, stale: bool) -> [u8; 3] {
-    if stale {
-        [150, 150, 150]
-    } else if remaining > 50.0 {
-        [52, 199, 89]
-    } else if remaining >= 20.0 {
-        [255, 204, 0]
-    } else {
-        [255, 59, 48]
-    }
+fn rgba([r, g, b, a]: [u8; 4]) -> (f64, f64, f64, f64) {
+    (r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, a as f64 / 255.0)
 }
 
 /// Agent colour dot in the header.
-fn dot(agent: Agent) -> gtk::DrawingArea {
+fn dot(color: [u8; 3]) -> gtk::DrawingArea {
     let da = gtk::DrawingArea::new();
     da.set_size_request(14, 14);
     da.set_valign(gtk::Align::Center);
-    let (r, g, b) = rgb(agent.color());
+    let (r, g, b) = rgb(color);
     da.connect_draw(move |_, cr| {
         cr.set_source_rgb(r, g, b);
         cr.arc(7.0, 7.0, 6.0, 0.0, 2.0 * PI);
@@ -225,24 +220,29 @@ fn dot(agent: Agent) -> gtk::DrawingArea {
 }
 
 /// Ring gauge with the remaining % in the middle, filled clockwise from 12 o'clock.
-fn gauge(remaining: f64, stale: bool) -> gtk::DrawingArea {
+fn gauge(remaining: f64, stale: bool, palette: Palette) -> gtk::DrawingArea {
     const SIZE: i32 = 48;
     let da = gtk::DrawingArea::new();
     da.set_size_request(SIZE, SIZE);
     da.set_valign(gtk::Align::Center);
-    let (r, g, b) = rgb(gauge_color(remaining, stale));
+    let (r, g, b, a) = rgba(palette.gauge(remaining, stale));
+    let track = palette.track.map(rgba);
     let text = pct(remaining);
     da.connect_draw(move |w, cr| {
         let fg = w.style_context().color(gtk::StateFlags::NORMAL);
         let c = SIZE as f64 / 2.0;
         let radius = c - 4.0;
         cr.set_line_width(5.0);
-        cr.set_source_rgba(fg.red(), fg.green(), fg.blue(), 0.18);
+        if let Some((tr, tg, tb, ta)) = track {
+            cr.set_source_rgba(tr, tg, tb, ta);
+        } else {
+            cr.set_source_rgba(fg.red(), fg.green(), fg.blue(), 0.18);
+        }
         cr.arc(c, c, radius, 0.0, 2.0 * PI);
         let _ = cr.stroke();
         let frac = (remaining / 100.0).clamp(0.0, 1.0);
         if frac > 0.0 {
-            cr.set_source_rgb(r, g, b);
+            cr.set_source_rgba(r, g, b, a);
             cr.set_line_cap(gtk::cairo::LineCap::Round);
             cr.arc(c, c, radius, -PI / 2.0, -PI / 2.0 + 2.0 * PI * frac);
             let _ = cr.stroke();
@@ -266,7 +266,7 @@ fn fill(body: &gtk::Box, c: &Content) {
     }
 
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    header.pack_start(&dot(c.agent), false, false, 0);
+    header.pack_start(&dot(c.palette.agent(c.agent)), false, false, 0);
     header.pack_start(&label(&c.title, "ai-title"), true, true, 0);
     let close = gtk::Button::with_label("×");
     close.set_relief(gtk::ReliefStyle::None);
@@ -278,13 +278,17 @@ fn fill(body: &gtk::Box, c: &Content) {
 
     for row in &c.rows {
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        line.pack_start(&gauge(row.remaining, c.stale), false, false, 0);
+        line.pack_start(&gauge(row.remaining, c.stale, c.palette), false, false, 0);
         let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
         text.set_valign(gtk::Align::Center);
         text.pack_start(&label(&format!("{}  残り {}%", row.label, pct(row.remaining)), "ai-label"), false, false, 0);
         text.pack_start(&label(&row.detail, "ai-sub"), false, false, 0);
         line.pack_start(&text, true, true, 0);
         body.pack_start(&line, false, false, 0);
+    }
+
+    for credit in &c.credits {
+        body.pack_start(&label(&format!("{}　{}", credit.label, credit.value), "ai-sub"), false, false, 0);
     }
 
     let footer = label(&c.footer, if c.warn { "ai-warn" } else { "ai-sub" });

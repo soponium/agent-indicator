@@ -1,13 +1,14 @@
 //! Claude Code: OAuth token from ~/.claude/.credentials.json → GET /api/oauth/usage.
 //! The token is only read, never stored, logged or refreshed.
 
+use std::fmt::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use crate::model::{FetchError, Kind, Snapshot, Window, clamp_pct};
+use crate::model::{Credit, FetchError, Kind, Snapshot, Window, clamp_pct};
 
 const URL: &str = "https://api.anthropic.com/api/oauth/usage";
 
@@ -78,7 +79,7 @@ pub fn fetch() -> Result<Snapshot, FetchError> {
         .body_mut()
         .read_json()
         .map_err(|_| FetchError::Other("応答を解析できません".into()))?;
-    Ok(Snapshot::new(plan, parse(&body)))
+    Ok(parse_snapshot(plan, &body))
 }
 
 fn short_err(e: &ureq::Error) -> String {
@@ -106,6 +107,54 @@ fn parse(body: &Value) -> Vec<Window> {
         .collect()
 }
 
+fn parse_snapshot(plan: Option<String>, body: &Value) -> Snapshot {
+    let mut snap = Snapshot::new(plan, parse(body));
+    if let Some(credit) = parse_extra_usage(body) {
+        snap.credits.push(credit);
+    }
+    snap
+}
+
+fn fmt_amount(v: &Value, dp: Option<u32>) -> Option<String> {
+    if let Some(dp) = dp {
+        let raw = v.as_f64().filter(|x| x.is_finite())?;
+        let val = raw / 10f64.powi(dp as i32);
+        let prec = dp as usize;
+        Some(format!("{val:.prec$}"))
+    } else if let Some(i) = v.as_i64() {
+        Some(i.to_string())
+    } else if let Some(u) = v.as_u64() {
+        Some(u.to_string())
+    } else {
+        let f = v.as_f64().filter(|x| x.is_finite())?;
+        if f.fract().abs() < 1e-9 { Some(format!("{f:.0}")) } else { Some(format!("{f:.2}")) }
+    }
+}
+
+fn parse_extra_usage(body: &Value) -> Option<Credit> {
+    let eu = body.get("extra_usage").filter(|e| e.is_object())?;
+    if eu.get("is_enabled").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let dp = eu.get("decimal_places").and_then(Value::as_i64).map(|d| d.clamp(0, 6) as u32);
+    let used = eu.get("used_credits").and_then(|v| fmt_amount(v, dp))?;
+    let limit = eu.get("monthly_limit").and_then(|v| fmt_amount(v, dp));
+    let currency = eu.get("currency").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+
+    let mut value = match limit {
+        Some(limit) => format!("{used} / {limit}"),
+        None => used,
+    };
+    if let Some(cur) = currency {
+        value.push(' ');
+        value.push_str(cur);
+    }
+    if let Some(u) = eu.get("utilization").and_then(Value::as_f64).filter(|u| u.is_finite()) {
+        let _ = write!(value, "（{:.0}%）", u.max(0.0).floor());
+    }
+    Some(Credit { label: "追加使用量".into(), value })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,5 +169,67 @@ mod tests {
         assert_eq!(w[0].remaining, 65.0);
         assert!((w[1].remaining - 95.3).abs() < 1e-9);
         assert!(w[0].resets_at.is_some());
+    }
+
+    #[test]
+    fn extra_usage_disabled_is_empty() {
+        let body: Value = serde_json::from_str(r#"{"five_hour":{"utilization":10.0},"extra_usage":{"is_enabled":false,"monthly_limit":5000,"used_credits":1234,"utilization":24.7,"currency":"USD","decimal_places":2}}"#).unwrap();
+        let snap = parse_snapshot(None, &body);
+        assert_eq!(snap.windows.len(), 1);
+        assert!(snap.credits.is_empty());
+
+        let nulls: Value = serde_json::from_str(r#"{"five_hour":{"utilization":10.0},"extra_usage":{"is_enabled":false,"monthly_limit":null,"used_credits":null,"utilization":null,"currency":null,"decimal_places":null}}"#).unwrap();
+        let snap = parse_snapshot(None, &nulls);
+        assert_eq!(snap.windows.len(), 1);
+        assert!(snap.credits.is_empty());
+    }
+
+    #[test]
+    fn extra_usage_with_decimal_places_and_utilization() {
+        let body: Value = serde_json::from_str(r#"{"five_hour":{"utilization":10.0},"extra_usage":{"is_enabled":true,"monthly_limit":5000,"used_credits":1234,"utilization":null,"currency":"USD","decimal_places":2}}"#).unwrap();
+        let snap = parse_snapshot(None, &body);
+        assert_eq!(snap.windows.len(), 1);
+        assert_eq!(snap.credits, vec![Credit { label: "追加使用量".into(), value: "12.34 / 50.00 USD".into() }]);
+
+        let with_util: Value = serde_json::from_str(r#"{"five_hour":{"utilization":10.0},"extra_usage":{"is_enabled":true,"monthly_limit":5000,"used_credits":1234,"utilization":24.7,"currency":"USD","decimal_places":2}}"#).unwrap();
+        let snap = parse_snapshot(None, &with_util);
+        assert_eq!(snap.credits, vec![Credit { label: "追加使用量".into(), value: "12.34 / 50.00 USD（24%）".into() }]);
+
+        let no_limit: Value = serde_json::from_str(r#"{"extra_usage":{"is_enabled":true,"monthly_limit":null,"used_credits":1234,"currency":"JPY","decimal_places":0}}"#).unwrap();
+        assert_eq!(parse_snapshot(None, &no_limit).credits, vec![Credit { label: "追加使用量".into(), value: "1234 JPY".into() }]);
+
+        let clamped_dp: Value = serde_json::from_str(r#"{"extra_usage":{"is_enabled":true,"used_credits":1000000,"decimal_places":10}}"#).unwrap();
+        assert_eq!(parse_snapshot(None, &clamped_dp).credits, vec![Credit { label: "追加使用量".into(), value: "1.000000".into() }]);
+    }
+
+    #[test]
+    fn extra_usage_without_decimal_places() {
+        let frac: Value = serde_json::from_str(r#"{"extra_usage":{"is_enabled":true,"used_credits":12.5,"monthly_limit":null,"currency":null,"decimal_places":null}}"#).unwrap();
+        assert_eq!(parse_snapshot(None, &frac).credits, vec![Credit { label: "追加使用量".into(), value: "12.50".into() }]);
+
+        let int: Value = serde_json::from_str(r#"{"extra_usage":{"is_enabled":true,"used_credits":12,"monthly_limit":50,"currency":"USD"}}"#).unwrap();
+        assert_eq!(parse_snapshot(None, &int).credits, vec![Credit { label: "追加使用量".into(), value: "12 / 50 USD".into() }]);
+    }
+
+    #[test]
+    fn extra_usage_nulls_and_malformed_do_not_fail_windows() {
+        for json in [
+            r#"{"five_hour":{"utilization":20.0},"extra_usage":null}"#,
+            r#"{"five_hour":{"utilization":20.0},"extra_usage":"x"}"#,
+            r#"{"five_hour":{"utilization":20.0},"extra_usage":{"is_enabled":true,"used_credits":null,"monthly_limit":5000,"currency":"USD","decimal_places":2}}"#,
+            r#"{"five_hour":{"utilization":20.0},"extra_usage":{"is_enabled":"yes","used_credits":100}}"#,
+            r#"{"five_hour":{"utilization":20.0},"extra_usage":{"is_enabled":true,"used_credits":"bad","monthly_limit":[],"currency":123,"decimal_places":"2","utilization":"25"}}"#,
+        ] {
+            let body: Value = serde_json::from_str(json).unwrap();
+            let snap = parse_snapshot(None, &body);
+            assert_eq!(snap.windows.len(), 1);
+            assert_eq!(snap.windows[0].remaining, 80.0);
+            assert!(snap.credits.is_empty());
+        }
+
+        let partial: Value = serde_json::from_str(r#"{"five_hour":{"utilization":20.0},"extra_usage":{"is_enabled":true,"used_credits":10,"monthly_limit":"bad","currency":123,"decimal_places":"2","utilization":"bad"}}"#).unwrap();
+        let snap = parse_snapshot(None, &partial);
+        assert_eq!(snap.windows.len(), 1);
+        assert_eq!(snap.credits, vec![Credit { label: "追加使用量".into(), value: "10".into() }]);
     }
 }
