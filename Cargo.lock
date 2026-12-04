@@ -17,6 +17,7 @@ dependencies = [
  "libc",
  "serde_json",
  "tao",
+ "toml_edit",
  "tray-icon",
  "ureq",
  "windows-sys 0.61.2",
@@ -2224,6 +2225,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

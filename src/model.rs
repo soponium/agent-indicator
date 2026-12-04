@@ -52,10 +52,17 @@ pub struct Window {
     pub resets_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Credit {
+    pub label: String,
+    pub value: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub plan: Option<String>,
     pub windows: Vec<Window>,
+    pub credits: Vec<Credit>,
     pub fetched_at: DateTime<Local>,
 }
 
@@ -88,7 +95,7 @@ pub fn pct(remaining: f64) -> String {
 
 impl Snapshot {
     pub fn new(plan: Option<String>, windows: Vec<Window>) -> Self {
-        Snapshot { plan, windows, fetched_at: Local::now() }
+        Snapshot { plan, windows, credits: Vec::new(), fetched_at: Local::now() }
     }
 
     /// Lowest remaining % among windows of the given kind.

@@ -48,14 +48,6 @@ fn quote(arg: &str) -> String {
     s
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn quote_escapes() {
-        assert_eq!(super::quote("/a b/$x%"), "\"/a b/\\$x%%\"");
-    }
-}
-
 pub fn is_enabled() -> bool {
     desktop_file().is_some_and(|p| p.exists())
 }
@@ -86,3 +78,11 @@ pub fn managed_by_systemd() -> bool {
 
 /// Only needed on Windows 11 (overflow area); trays on Linux show every item.
 pub fn promote_tray_icons() {}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn quote_escapes() {
+        assert_eq!(super::quote("/a b/$x%"), "\"/a b/\\$x%%\"");
+    }
+}
